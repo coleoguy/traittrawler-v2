@@ -226,6 +226,11 @@ def compile_linkml_from_ontology(
                 **({"suggested_min": extra["min"], "suggested_max": extra["max"]} if "min" in extra else {}),
             },
         }
+        num_prop: dict[str, Any] = {"type": ["number", "null"]}
+        if "min" in extra and extra["min"] is not None:
+            num_prop["minimum"] = extra["min"]
+        if "max" in extra and extra["max"] is not None:
+            num_prop["maximum"] = extra["max"]
         json_props[ename] = {
             "type": "object",
             "properties": {
@@ -234,7 +239,7 @@ def compile_linkml_from_ontology(
                     "enum": ["reported", "not_reported", "unresolved", "conflicting", "not_applicable"],
                 },
                 "value": {},
-                "numeric_value": {"type": ["number", "null"]},
+                "numeric_value": num_prop,
                 "unit": {"type": ["string", "null"]},
             },
             "required": ["state"],

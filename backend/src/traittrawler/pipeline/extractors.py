@@ -502,7 +502,10 @@ def run_document_extraction_pipeline(
     )
 
     runner = hook_runner or HookRunner()
-    ctx = ValidationContext(ontology=ontology)
+    ctx = ValidationContext(
+        ontology=ontology,
+        schema_json=schema_row.json_schema if schema_row else None,
+    )
     w = writer or SingleWriter()
     outcomes: list[CommitOutcome] = []
 

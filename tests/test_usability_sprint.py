@@ -40,13 +40,10 @@ from traittrawler.providers.base import (
 )
 from traittrawler.providers.router import UniversalModelRouter
 from traittrawler.validation.hooks import (
-    DEFAULT_DOMAIN_HOOKS,
     HookRunner,
     ValidationContext,
-    hook_chromosome_bounds,
     hook_karyotype_2n_hac_arithmetic,
-    hook_selfing_rate_bounds,
-    hook_sleep_duration_bounds,
+    hook_schema_constraints,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -430,37 +427,47 @@ def test_persistent_routing_calibration_domain_hooks_and_ontology_pr_export(tmp_
     assert st["routing"]["local_base_url"] == "http://192.168.1.42:8080/v1"
     assert st["routing"]["budget_limit_usd"] == 42.5
 
-    # 2. Expanded domain hooks catch biologically impossible values
-    ctx = ValidationContext()
-    bad_chr = CandidateClaimInput(
+    # 2. Generic schema-driven constraint hook enforces ANY project's own compiled bounds & CURIE enums
+    schema_ctx = ValidationContext(
+        schema_json={
+            "properties": {
+                "arbitrary_trait_ratio": {
+                    "properties": {"numeric_value": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0}}
+                },
+                "arbitrary_ontology_slot": {
+                    "properties": {"ontology_curie": {"type": ["string", "null"], "enum": ["ONT:0001", "ONT:0002"]}}
+                },
+            }
+        }
+    )
+    out_of_range = CandidateClaimInput(
         project_id="p",
-        taxon=TaxonIdentityInput(printed_name="Tribolium castaneum"),
-        trait_payload={"diploid_number_2n": TraitValue(state=FieldState.REPORTED, value="5000", numeric_value=5000.0)},
+        taxon=TaxonIdentityInput(printed_name="Example species"),
+        trait_payload={"arbitrary_trait_ratio": TraitValue(state=FieldState.REPORTED, value="1.5", numeric_value=1.5)},
         primary_doi="10.1000/test",
     )
-    assert hook_chromosome_bounds(bad_chr, ctx).verdict == "fail"
+    assert hook_schema_constraints(out_of_range, schema_ctx).verdict == "fail"
 
-    bad_sleep = CandidateClaimInput(
+    bad_branch_curie = CandidateClaimInput(
         project_id="p",
-        taxon=TaxonIdentityInput(printed_name="Aplysia californica"),
+        taxon=TaxonIdentityInput(printed_name="Example species"),
         trait_payload={
-            "total_sleep_hours_per_day": TraitValue(state=FieldState.REPORTED, value="26", numeric_value=26.0, unit="h/day")
+            "arbitrary_ontology_slot": TraitValue(state=FieldState.REPORTED, value="Other", ontology_curie="ONT:9999")
         },
         primary_doi="10.1000/test",
     )
-    assert hook_sleep_duration_bounds(bad_sleep, ctx).verdict == "fail"
+    assert hook_schema_constraints(bad_branch_curie, schema_ctx).verdict == "fail"
 
-    bad_self = CandidateClaimInput(
+    valid_claim = CandidateClaimInput(
         project_id="p",
-        taxon=TaxonIdentityInput(printed_name="Solanum lycopersicum"),
+        taxon=TaxonIdentityInput(printed_name="Example species"),
         trait_payload={
-            "selfing_rate": TraitValue(state=FieldState.REPORTED, value="0.7", numeric_value=0.7),
-            "outcrossing_rate": TraitValue(state=FieldState.REPORTED, value="0.6", numeric_value=0.6),
+            "arbitrary_trait_ratio": TraitValue(state=FieldState.REPORTED, value="0.4", numeric_value=0.4),
+            "arbitrary_ontology_slot": TraitValue(state=FieldState.REPORTED, value="Valid", ontology_curie="ONT:0001"),
         },
         primary_doi="10.1000/test",
     )
-    assert hook_selfing_rate_bounds(bad_self, ctx).verdict == "fail"
-    assert len(DEFAULT_DOMAIN_HOOKS) >= 5
+    assert hook_schema_constraints(valid_claim, schema_ctx).verdict == "pass"
 
     # 3. Ontology maintainer bundle export (GitHub Issue MD + ROBOT TSV) + Live Calibration after 3 reviews
     boot = c2.post(

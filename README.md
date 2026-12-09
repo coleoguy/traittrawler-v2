@@ -26,7 +26,7 @@ TraitTrawler 2.0 turns domain ontologies (OLS4, `.obo`, `.owl`, or working `.tsv
   - Every human decision stamps your **Curator ORCID** (`pav:curatedBy`) and appends to a **hash-chained `AuditEvent` ledger**.
 
 - **Quality, Calibration & GoaT Compliance Lab (Tab 4)**:
-  - Deterministic **universal + domain hooks** (quote grounding, citation required, verbatim name preservation, 5-state integrity, ontology term validity, `2n = 2*HAC + n_sex` arithmetic, chromosome bounds, sleep duration bounds, selfing/outcrossing bounds, compilation guard).
+  - Deterministic **universal & schema-driven hooks** (quote grounding, citation required, verbatim name preservation, 5-state integrity, ontology term validity, project-defined LinkML/schema bounds & allowed branch CURIEs, and secondary compilation guard—plus opt-in per-project custom hooks).
   - Live **Isotonic PAV Confidence Calibration** auto-fitted from human review decisions + LLM token/spend telemetry.
   - Live locally-cached **GBIF v2 + NCBI E-utilities TaxID** resolution for **GoaT** compatibility.
 

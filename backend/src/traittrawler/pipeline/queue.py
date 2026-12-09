@@ -21,7 +21,7 @@ from traittrawler.pipeline.extractors import run_document_extraction_pipeline
 from traittrawler.providers.base import BudgetExceededError, QuotaExceededError
 from traittrawler.providers.router import UniversalModelRouter
 from traittrawler.validation.calibration import fit_project_calibrator
-from traittrawler.validation.hooks import DEFAULT_DOMAIN_HOOKS, HookRunner
+from traittrawler.validation.hooks import HookRunner
 
 
 def _ts() -> str:
@@ -178,7 +178,7 @@ class BackgroundJobManager:
             offline=offline_tax,
         )
         writer = SingleWriter()
-        runner = HookRunner(extra_hooks=DEFAULT_DOMAIN_HOOKS)
+        runner = HookRunner()
 
         for idx in range(start_idx, len(shas)):
             sig = self._check_signal(job_id)

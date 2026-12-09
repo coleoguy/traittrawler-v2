@@ -1,10 +1,11 @@
-"""Deterministic validation hooks (universal + trait-specific Pass/Fail gates)."""
+"""Deterministic validation hooks (universal + schema-driven Pass/Fail gates)."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from traittrawler.bootstrap.ontology_loader import OntologyGraph
 from traittrawler.core.types import (
@@ -18,7 +19,7 @@ from traittrawler.core.types import (
 from traittrawler.grounding.ontology import OntologyGrounder
 
 _GARBAGE_SPECIES_PATTERNS = re.compile(
-    r"(open\s*access|creative\s*commons|chromosome\s*number|karyotype\s*analysis|table\s+\d+|figure\s+\d+)",
+    r"(open\s*access|creative\s*commons|table\s+\d+|figure\s+\d+)",
     re.I,
 )
 
@@ -27,6 +28,7 @@ _GARBAGE_SPECIES_PATTERNS = re.compile(
 class ValidationContext:
     ontology: OntologyGraph | None = None
     slot_root_curies: dict[str, str] | None = None
+    schema_json: dict[str, Any] | None = None
 
 
 HookFn = Callable[[CandidateClaimInput, ValidationContext], HookResult]
@@ -55,7 +57,7 @@ def hook_quote_grounded(claim: CandidateClaimInput, _ctx: ValidationContext) -> 
 
 
 def hook_citation_required(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
-    """HARD: Prevents unattributed records (eliminates the v6 609-row no-citation leak)."""
+    """HARD: Prevents unattributed records (eliminates unlinked no-citation rows)."""
     if (claim.primary_doi or "").strip() or (claim.primary_citation or "").strip():
         return HookResult.passed("hook_citation_required")
     return HookResult.failed(
@@ -116,8 +118,63 @@ def hook_ontology_terms_valid(claim: CandidateClaimInput, ctx: ValidationContext
     return HookResult.passed("hook_ontology_terms_valid")
 
 
+def hook_schema_constraints(claim: CandidateClaimInput, ctx: ValidationContext) -> HookResult:
+    """GENERIC: Enforce slot-level numeric bounds and allowed CURIE enums defined by the project's own schema."""
+    if not ctx.schema_json:
+        return HookResult.passed("hook_schema_constraints")
+    props = ctx.schema_json.get("properties") or {}
+    for slot_name, tv in claim.trait_payload.items():
+        if tv.state != FieldState.REPORTED:
+            continue
+        slot_schema = props.get(slot_name)
+        if not isinstance(slot_schema, dict):
+            continue
+        slot_props = slot_schema.get("properties") or {}
+
+        # Check permissible ontology CURIE enum if defined by this project's compiled ontology branch
+        curie_spec = slot_props.get("ontology_curie") or {}
+        allowed_curies = curie_spec.get("enum")
+        if tv.ontology_curie and isinstance(allowed_curies, list) and allowed_curies:
+            if tv.ontology_curie not in allowed_curies:
+                return HookResult.failed(
+                    "hook_schema_constraints",
+                    f"Slot {slot_name!r} CURIE {tv.ontology_curie!r} is outside the schema's allowed ontology branch.",
+                    HookSeverity.HARD,
+                )
+
+        # Check numeric bounds if defined by this project's schema (e.g., LinkML range or spreadsheet profile)
+        num_spec = slot_props.get("numeric_value") or {}
+        if tv.numeric_value is not None and isinstance(num_spec, dict):
+            min_v = num_spec.get("minimum")
+            max_v = num_spec.get("maximum")
+            if min_v is not None and tv.numeric_value < float(min_v):
+                return HookResult.failed(
+                    "hook_schema_constraints",
+                    f"Slot {slot_name!r} value {tv.numeric_value} is below schema minimum {min_v}.",
+                    HookSeverity.SOFT,
+                )
+            if max_v is not None and tv.numeric_value > float(max_v):
+                return HookResult.failed(
+                    "hook_schema_constraints",
+                    f"Slot {slot_name!r} value {tv.numeric_value} exceeds schema maximum {max_v}.",
+                    HookSeverity.SOFT,
+                )
+    return HookResult.passed("hook_schema_constraints")
+
+
+def hook_compilation_flag_consistency(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
+    """SOFT: Flag secondary compilation rows so curators verify primary provenance before merging."""
+    if claim.is_compilation or claim.signal_type == SignalType.COMPILATION:
+        return HookResult.failed(
+            "hook_compilation_flag_consistency",
+            "Secondary compilation/review record — verify primary citation to prevent double-counting.",
+            HookSeverity.SOFT,
+        )
+    return HookResult.passed("hook_compilation_flag_consistency")
+
+
 def hook_karyotype_2n_hac_arithmetic(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
-    """SOFT/HARD: Verify 2n == 2 * HAC + n_sex_chr when all three are reported (catches off-by-1 errors)."""
+    """OPT-IN example plugin hook: verify 2n == 2 * HAC + n_sex_chr when a karyotype project enables it."""
     hac_tv = claim.trait_payload.get("haploid_autosome_count")
     dip_tv = claim.trait_payload.get("diploid_number_2n")
     scs_tv = claim.trait_payload.get("sex_chromosome_system") or claim.trait_payload.get("sex_chromosome_karyotype")
@@ -131,7 +188,6 @@ def hook_karyotype_2n_hac_arithmetic(claim: CandidateClaimInput, _ctx: Validatio
     dip = int(round(dip_tv.numeric_value))
     scs_raw = str((scs_tv.value if scs_tv else "") or (scs_tv.ontology_label if scs_tv else "")).strip().upper()
 
-    # Standard expected sex chromosome count
     if scs_raw in {"XY", "ZW", "XYP", "NEOXY", "NEO-XY"}:
         expected = 2 * hac + 2
         if dip != expected:
@@ -151,132 +207,19 @@ def hook_karyotype_2n_hac_arithmetic(claim: CandidateClaimInput, _ctx: Validatio
     return HookResult.passed("hook_karyotype_2n_hac_arithmetic")
 
 
-def hook_chromosome_bounds(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
-    """HARD/SOFT: Ensure reported chromosome counts are biologically plausible positive integers."""
-    dip_tv = claim.trait_payload.get("diploid_number_2n")
-    if dip_tv and dip_tv.state == FieldState.REPORTED and dip_tv.numeric_value is not None:
-        v = dip_tv.numeric_value
-        if v < 2 or v > 1440:
-            return HookResult.failed(
-                "hook_chromosome_bounds",
-                f"Implausible diploid number 2n={v} (expected 2..1440).",
-                HookSeverity.HARD,
-            )
-        if abs(v - round(v)) > 1e-6:
-            return HookResult.failed(
-                "hook_chromosome_bounds",
-                f"Non-integer diploid number 2n={v}.",
-                HookSeverity.SOFT,
-            )
-    hac_tv = claim.trait_payload.get("haploid_autosome_count")
-    if hac_tv and hac_tv.state == FieldState.REPORTED and hac_tv.numeric_value is not None:
-        v = hac_tv.numeric_value
-        if v < 1 or v > 720:
-            return HookResult.failed(
-                "hook_chromosome_bounds",
-                f"Implausible haploid autosome count HAC={v} (expected 1..720).",
-                HookSeverity.HARD,
-            )
-    return HookResult.passed("hook_chromosome_bounds")
-
-
-def hook_sleep_duration_bounds(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
-    """HARD: Sleep duration traits (h/day) must lie in [0, 24], and REM + NREM <= Total + 0.5."""
-    sleep_slots = {
-        k: tv
-        for k, tv in claim.trait_payload.items()
-        if tv.state == FieldState.REPORTED
-        and tv.numeric_value is not None
-        and "sleep" in k.lower()
-        and ("hour" in k.lower() or (tv.unit or "").lower() in {"h", "h/day", "hours", "hr", "hrs"})
-    }
-    for k, tv in sleep_slots.items():
-        val = float(tv.numeric_value or 0.0)
-        if val < 0.0 or val > 24.0:
-            return HookResult.failed(
-                "hook_sleep_duration_bounds",
-                f"Sleep slot {k!r}={val} h/day is outside physical bounds [0, 24].",
-                HookSeverity.HARD,
-            )
-    tot = claim.trait_payload.get("total_sleep_hours_per_day")
-    rem = claim.trait_payload.get("rem_sleep_hours_per_day")
-    nrem = claim.trait_payload.get("nrem_sleep_hours_per_day")
-    if (
-        tot
-        and rem
-        and nrem
-        and all(t.state == FieldState.REPORTED and t.numeric_value is not None for t in (tot, rem, nrem))
-    ):
-        if float(rem.numeric_value or 0.0) + float(nrem.numeric_value or 0.0) > float(tot.numeric_value or 0.0) + 0.5:
-            return HookResult.failed(
-                "hook_sleep_duration_bounds",
-                f"REM ({rem.numeric_value}) + NREM ({nrem.numeric_value}) exceeds Total sleep ({tot.numeric_value}).",
-                HookSeverity.SOFT,
-            )
-    return HookResult.passed("hook_sleep_duration_bounds")
-
-
-def hook_selfing_rate_bounds(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
-    """HARD: Selfing/outcrossing rates must be probabilities in [0, 1] and sum to ~1 if both reported."""
-    self_tv = claim.trait_payload.get("selfing_rate")
-    out_tv = claim.trait_payload.get("outcrossing_rate")
-    for name, tv in (("selfing_rate", self_tv), ("outcrossing_rate", out_tv)):
-        if tv and tv.state == FieldState.REPORTED and tv.numeric_value is not None:
-            v = float(tv.numeric_value)
-            if v < 0.0 or v > 1.0:
-                return HookResult.failed(
-                    "hook_selfing_rate_bounds",
-                    f"{name}={v} is outside probability bounds [0.0, 1.0].",
-                    HookSeverity.HARD,
-                )
-    if (
-        self_tv
-        and out_tv
-        and self_tv.state == FieldState.REPORTED
-        and out_tv.state == FieldState.REPORTED
-        and self_tv.numeric_value is not None
-        and out_tv.numeric_value is not None
-    ):
-        total = float(self_tv.numeric_value) + float(out_tv.numeric_value)
-        if not (0.95 <= total <= 1.05):
-            return HookResult.failed(
-                "hook_selfing_rate_bounds",
-                f"selfing_rate ({self_tv.numeric_value}) + outcrossing_rate ({out_tv.numeric_value}) = {total:.3f} != 1.0.",
-                HookSeverity.SOFT,
-            )
-    return HookResult.passed("hook_selfing_rate_bounds")
-
-
-def hook_compilation_flag_consistency(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
-    """SOFT: Flag secondary compilation rows so curators verify primary provenance before merging."""
-    if claim.is_compilation or claim.signal_type == SignalType.COMPILATION:
-        return HookResult.failed(
-            "hook_compilation_flag_consistency",
-            "Secondary compilation/review record — verify primary citation to prevent double-counting.",
-            HookSeverity.SOFT,
-        )
-    return HookResult.passed("hook_compilation_flag_consistency")
-
-
 UNIVERSAL_HOOKS: list[HookFn] = [
     hook_quote_grounded,
     hook_citation_required,
     hook_verbatim_name_preserved,
     hook_five_state_integrity,
     hook_ontology_terms_valid,
-]
-
-DEFAULT_DOMAIN_HOOKS: list[HookFn] = [
-    hook_karyotype_2n_hac_arithmetic,
-    hook_chromosome_bounds,
-    hook_sleep_duration_bounds,
-    hook_selfing_rate_bounds,
+    hook_schema_constraints,
     hook_compilation_flag_consistency,
 ]
 
 
 class HookRunner:
-    """Executes universal + project-specific deterministic hooks on a candidate claim."""
+    """Executes universal + schema-driven hooks (plus any opt-in project plugin hooks)."""
 
     def __init__(self, extra_hooks: list[HookFn] | None = None) -> None:
         self.hooks: list[HookFn] = list(UNIVERSAL_HOOKS) + list(extra_hooks or [])

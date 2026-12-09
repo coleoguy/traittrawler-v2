@@ -76,7 +76,7 @@ from traittrawler.providers.cloud_api import CloudAPIProvider, KeychainVault
 from traittrawler.providers.local_mlx import LocalOpenAIProvider, detect_local_hardware
 from traittrawler.providers.router import UniversalModelRouter
 from traittrawler.validation.calibration import fit_project_calibrator
-from traittrawler.validation.hooks import DEFAULT_DOMAIN_HOOKS, HookRunner
+from traittrawler.validation.hooks import HookRunner
 
 
 class _HeuristicDemoProvider(ModelProvider):
@@ -1067,7 +1067,7 @@ def create_app(
             ont = _load_project_ontology(snap)
             router = _build_router(force_demo=req.use_demo_extractor)
             tax = TaxonomyResolver(cache_path=root / "taxonomy_cache.json", offline=req.use_demo_extractor)
-            runner = HookRunner(extra_hooks=DEFAULT_DOMAIN_HOOKS)
+            runner = HookRunner()
             cal, _ = fit_project_calibrator(sess, project_id)
             outcomes = run_document_extraction_pipeline(
                 sess,
