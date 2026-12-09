@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "traittrawler"
+version = "2.0.0a1"
+description = "Ontology-first, evidence-hardened scientific trait extraction and curation engine"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "Heath Blackmon", email = "coleoguy@gmail.com" }
+]
+dependencies = [
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "sqlalchemy>=2.0",
+  "pyyaml>=6.0",
+  "httpx>=0.27",
+  "pymupdf>=1.24",
+  "openpyxl>=3.1",
+  "keyring>=25.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.6",
+]
+ontology = [
+  "oaklib>=0.6",
+  "linkml-runtime>=1.8",
+]
+api = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "litellm>=1.50",
+]
+local-mlx = [
+  "mlx-lm>=0.20; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+[project.scripts]
+traittrawler = "traittrawler.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/traittrawler"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["../tests"]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]

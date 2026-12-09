@@ -1,0 +1,224 @@
+id: https://w3id.org/traittrawler/core_provenance
+name: core_provenance
+title: TraitTrawler 2.0 Core Provenance & Evidence Schema
+description: >-
+  Shared base LinkML schema imported by every ontology-compiled TraitTrawler 2.0
+  project schema. Enforces 5-state field semantics, verbatim printed taxon names,
+  pinned taxonomy/ontology snapshots, hard evidence anchors, and Darwin Core /
+  PAV / PROV-O epistemic separation between machine and human observations.
+version: 2.0.0
+license: MIT
+prefixes:
+  tt: https://w3id.org/traittrawler/vocab/
+  linkml: https://w3id.org/linkml/
+  dwc: http://rs.tdwg.org/dwc/terms/
+  pav: http://purl.org/pav/
+  prov: http://www.w3.org/ns/prov#
+  dcterms: http://purl.org/dc/terms/
+default_prefix: tt
+default_range: string
+
+imports:
+  - linkml:types
+
+enums:
+  FieldStateEnum:
+    description: Explicit 5-state epistemology for every trait observation slot.
+    permissible_values:
+      reported:
+        description: Trait value explicitly reported in the source document.
+      not_reported:
+        description: Source examined, trait not reported for this taxon/context.
+      unresolved:
+        description: Source mentions trait ambiguously or inconclusively.
+      conflicting:
+        description: Source(s) contain contradictory assertions for this trait.
+      not_applicable:
+        description: Trait is biologically inapplicable to this taxon or life stage.
+
+  SignalTypeEnum:
+    permissible_values:
+      primary:
+        description: Direct observation or measurement reported in a primary study.
+      compilation:
+        description: Secondary value compiled from an earlier primary citation.
+      figure_extracted:
+        description: Numeric/categorical value read from a figure or plot crop.
+      legacy_curated:
+        description: Imported from an existing lab spreadsheet pending PDF grounding.
+
+  CurationStatusEnum:
+    permissible_values:
+      machine_draft:
+        description: AI-extracted record passing all hard validation hooks.
+      needs_review:
+        description: AI-extracted record flagged for human adjudication.
+      human_verified:
+        description: Confirmed unchanged by a human domain expert against source PDF.
+      human_edited:
+        description: Edited and confirmed by a human domain expert against source PDF.
+      rejected:
+        description: Rejected by hard validation hook or human reviewer.
+      conflicting_lit:
+        description: Confirmed genuine disagreement across primary literature.
+      legacy_curated:
+        description: Imported from an existing spreadsheet prior to PDF verification.
+
+  DwCBasisOfRecordEnum:
+    permissible_values:
+      MachineObservation: {}
+      HumanObservation: {}
+      PreservedSpecimen: {}
+      LivingSpecimen: {}
+      FossilSpecimen: {}
+      MaterialSample: {}
+
+  DwCVerificationStatusEnum:
+    permissible_values:
+      PredictedByMachine: {}
+      ValidatedByHuman: {}
+      Unverified: {}
+
+  GroundingModeEnum:
+    permissible_values:
+      strict_substring: {}
+      normalized_substring: {}
+      token_overlap: {}
+      bbox_ocr: {}
+      figure_crop: {}
+      failed: {}
+      legacy_unverified: {}
+
+  SourceModalityEnum:
+    permissible_values:
+      text: {}
+      table: {}
+      image: {}
+      both: {}
+
+classes:
+  TraitValue:
+    description: Wrapper combining a 5-state epistemic flag with typed value and ontology CURIE.
+    attributes:
+      state:
+        range: FieldStateEnum
+        required: true
+      value:
+        range: string
+      numeric_value:
+        range: float
+      unit:
+        range: string
+      ontology_curie:
+        range: string
+        description: Pinned ontology CURIE (e.g. TOSO:0000103). Never bare label alone.
+      ontology_label:
+        range: string
+      qualifier:
+        range: string
+
+  EvidenceAnchor:
+    description: Verifiable link to a specific page, verbatim quote, and/or crop in a SHA-256 PDF.
+    attributes:
+      document_sha256:
+        required: true
+      page_number:
+        range: integer
+        required: true
+      verbatim_quote:
+        required: true
+      context_before_10w:
+        range: string
+      context_after_10w:
+        range: string
+      bbox_json:
+        range: string
+      crop_blob_path:
+        range: string
+      source_modality:
+        range: SourceModalityEnum
+        required: true
+      grounding_mode:
+        range: GroundingModeEnum
+        required: true
+      grounding_score:
+        range: float
+
+  TaxonIdentity:
+    description: Verbatim printed taxon string plus deterministically resolved pinned taxonomy IDs.
+    attributes:
+      printed_name:
+        required: true
+        description: Exact taxon string as printed in the source (never silently overwritten).
+      canonical_species:
+        range: string
+      subspecies:
+        range: string
+      taxon_rank:
+        range: string
+      ncbi_taxid:
+        range: integer
+        description: Stable join key to GoaT and NCBI Taxonomy.
+      gbif_usage_key:
+        range: integer
+      otl_ott_id:
+        range: integer
+      resolution_status:
+        range: string
+        required: true
+      taxonomy_snapshot_id:
+        range: string
+
+  CanonicalTraitRecord:
+    description: Base class for all TraitTrawler 2.0 trait records.
+    attributes:
+      record_id:
+        identifier: true
+        required: true
+      taxon:
+        range: TaxonIdentity
+        required: true
+      evidence_anchors:
+        range: EvidenceAnchor
+        multivalued: true
+        inlined_as_list: true
+      signal_type:
+        range: SignalTypeEnum
+        required: true
+      curation_status:
+        range: CurationStatusEnum
+        required: true
+      is_compilation:
+        range: boolean
+        required: true
+      primary_doi:
+        range: string
+      primary_citation:
+        range: string
+      calibrated_confidence:
+        range: float
+      confidence_tier:
+        range: string
+      dwc_basisOfRecord:
+        range: DwCBasisOfRecordEnum
+        required: true
+        slot_uri: dwc:basisOfRecord
+      dwc_identificationVerificationStatus:
+        range: DwCVerificationStatusEnum
+        required: true
+        slot_uri: dwc:identificationVerificationStatus
+      dwc_recordedBy:
+        range: string
+        required: true
+        slot_uri: dwc:recordedBy
+      pav_curatedBy:
+        range: string
+        slot_uri: pav:curatedBy
+      prov_wasDerivedFrom:
+        range: string
+        required: true
+        slot_uri: prov:wasDerivedFrom
+      dcterms_created:
+        range: datetime
+        required: true
+        slot_uri: dcterms:created

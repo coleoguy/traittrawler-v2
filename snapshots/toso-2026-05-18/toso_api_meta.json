@@ -1,0 +1,73 @@
+{
+  "baseUri" : [ "http://purl.obolibrary.org/obo/TOSO_" ],
+  "definition" : [ "The Tree of Sex ontology covers any trait related to reproduction included in the Tree of Sex database" ],
+  "definition_property" : [ "http://purl.obolibrary.org/obo/IAO_0000115" ],
+  "description" : "The Tree of Sex Ontology (TOSO) covers any trait related to reproduction included in the Tree of Sex database. Development snapshot built from the `develop` branch of https://github.com/Tree-of-Sex/ToS-Ontology. DO NOT USE IN PRODUCTION.\n",
+  "homepage" : "https://treeofsex.org/",
+  "imported" : false,
+  "iri" : "http://purl.obolibrary.org/obo/toso.owl",
+  "isObsolete" : false,
+  "label" : [ "Tree of Sex ontology" ],
+  "language" : [ "en" ],
+  "linkedEntities" : {
+    "http://purl.obolibrary.org/obo/IAO_0000115" : {
+      "numAppearsIn" : 1.0,
+      "hasLocalDefinition" : true,
+      "label" : [ "IAO_0000115" ],
+      "curie" : "IAO:0000115",
+      "type" : [ "property", "annotationProperty", "entity" ]
+    },
+    "http://purl.org/dc/terms/description" : {
+      "numAppearsIn" : 1.0,
+      "hasLocalDefinition" : true,
+      "label" : [ "description" ],
+      "curie" : "description",
+      "type" : [ "property", "annotationProperty", "entity" ]
+    },
+    "http://purl.org/dc/terms/license" : {
+      "numAppearsIn" : 1.0,
+      "hasLocalDefinition" : true,
+      "label" : [ "license" ],
+      "curie" : "license",
+      "type" : [ "property", "annotationProperty", "entity" ]
+    },
+    "http://purl.org/dc/terms/title" : {
+      "numAppearsIn" : 1.0,
+      "hasLocalDefinition" : true,
+      "label" : [ "title" ],
+      "curie" : "title",
+      "type" : [ "property", "annotationProperty", "entity" ]
+    },
+    "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym" : {
+      "url" : "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym",
+      "source" : "https://raw.githubusercontent.com/biopragmatics/bioregistry/main/exports/registry/registry.json",
+      "curie" : "oboinowl:hasExactSynonym"
+    }
+  },
+  "linksTo" : [ "http://purl.org/dc/terms/license", "http://purl.org/dc/terms/title", "http://purl.obolibrary.org/obo/IAO_0000115", "http://purl.org/dc/terms/description" ],
+  "loaded" : "2026-10-23T14:07:26.449185306",
+  "numDescendants" : 0.0,
+  "numHierarchicalDescendants" : 0.0,
+  "numberOfClasses" : "121",
+  "numberOfEntities" : "130",
+  "numberOfIndividuals" : "0",
+  "numberOfProperties" : "9",
+  "oboSlims" : false,
+  "ontologyId" : "toso",
+  "ontologyPurl" : "file:///mnt/ontologies/toso.owl",
+  "preferredPrefix" : "TOSO",
+  "reasoner" : "EL",
+  "searchableAnnotationValues" : [ "The Tree of Sex ontology covers any trait related to reproduction included in the Tree of Sex database", false ],
+  "sourceFileTimestamp" : "Fri Oct 23 14:07:26 UTC 2026",
+  "synonym_property" : [ "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym" ],
+  "title" : "Tree of Sex Ontology (Development Snapshot)",
+  "tracker" : "https://github.com/Tree-of-Sex/ToS-Ontology/issues",
+  "type" : [ "ontology" ],
+  "uri" : "http://purl.obolibrary.org/obo/toso.owl",
+  "http://purl.org/dc/terms/description" : "The Tree of Sex ontology covers any trait related to reproduction included in the Tree of Sex database",
+  "http://purl.org/dc/terms/license" : "https://creativecommons.org/licenses/unspecified",
+  "http://purl.org/dc/terms/title" : "Tree of Sex ontology",
+  "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" : "http://www.w3.org/2002/07/owl#Ontology",
+  "http://www.w3.org/2002/07/owl#versionIRI" : "http://purl.obolibrary.org/obo/toso/releases/2026-05-18/toso.owl",
+  "http://www.w3.org/2002/07/owl#versionInfo" : "2026-05-18"
+}
