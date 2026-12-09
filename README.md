@@ -16,10 +16,19 @@ TraitTrawler 2.0 turns published scientific literature into verifiable, ontology
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete architecture blueprint, data model, 4-mode Universal Model Router, and 6-workspace GUI design.
 
-## Quickstart (Phase 1 Core Engine)
+## Quickstart (Launch the 6-Workspace GUI)
 
 ```bash
 cd backend
-uv sync --extra dev
-uv run pytest ../tests
+uv sync --extra api --extra dev
+uv run traittrawler serve --port 8420
+```
+
+Then open **http://127.0.0.1:8420** in your browser.
+
+### Run the Test Suite
+
+```bash
+cd backend
+uv run pytest -v ../tests
 ```

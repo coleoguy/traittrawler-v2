@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraitTrawler 2.0 — Ontology-First Evidence Workbench</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>TraitTrawler <span>2.0</span></h1>
+    </div>
+
+    <div class="topbar-controls">
+      <label class="inline-field">
+        <span>Project</span>
+        <select id="project-select"></select>
+      </label>
+      <label class="inline-field">
+        <span>Curator ORCID</span>
+        <input id="orcid-input" type="text" placeholder="0000-0002-0000-0000" />
+      </label>
+      <span id="compute-pill" class="pill pill-muted">Detecting compute...</span>
+    </div>
+  </header>
+
+  <nav class="tabs" id="workspace-tabs">
+    <button class="tab active" data-tab="studio">1. Ontology &amp; Schema Studio</button>
+    <button class="tab" data-tab="corpus">2. Corpus &amp; Pipeline</button>
+    <button class="tab" data-tab="workbench">3. Verification Workbench</button>
+    <button class="tab" data-tab="quality">4. Quality &amp; Compliance</button>
+    <button class="tab" data-tab="explorer">5. Explorer &amp; Exports</button>
+    <button class="tab" data-tab="compute">6. Compute &amp; Model Hub</button>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <main class="main">
+    <!-- 1. ONTOLOGY & SCHEMA STUDIO -->
+    <section id="tab-studio" class="workspace active">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Bootstrap New Project (Ontology-First)</h2>
+          <p class="muted">
+            Start from a pinned ontology (OLS4 URL, <code>.obo</code>, <code>.owl</code>, or working <code>.tsv</code>)—optionally paired with an existing lab spreadsheet (<code>.csv</code>/<code>.tsv</code>/<code>.xlsx</code>).
+          </p>
+          <form id="bootstrap-form" class="stack">
+            <label>Project Name
+              <input name="name" type="text" required placeholder="e.g. Tree of Sex — Coleoptera Karyotypes" />
+            </label>
+            <div class="grid-2-tight">
+              <label>Clade Scope
+                <input name="clade_scope" type="text" value="Coleoptera" />
+              </label>
+              <label>Built-in Pinned Ontology Snapshot
+                <select name="builtin_snapshot" id="builtin-snapshot-select"></select>
+              </label>
+            </div>
+            <label>Or Live OLS4 URL (overrides built-in snapshot)
+              <input name="ols4_url" type="url" placeholder="https://toso.tol.sanger.ac.uk/ontologies/toso" />
+            </label>
+            <label>Or Upload Ontology File (<code>.obo</code>, <code>.owl</code>, <code>.tsv</code>)
+              <input name="ontology_file" type="file" accept=".obo,.owl,.rdf,.xml,.tsv,.csv" />
+            </label>
+            <label>Optional: Existing Database Spreadsheet (<code>.csv</code>, <code>.tsv</code>, <code>.xlsx</code>)
+              <input name="spreadsheet_file" type="file" accept=".csv,.tsv,.xlsx" />
+            </label>
+            <div class="grid-2-tight">
+              <label class="checkbox-row">
+                <input name="import_legacy_rows" type="checkbox" checked />
+                <span>Import existing rows as <code>legacy_curated</code></span>
+              </label>
+              <label>Legacy Row Import Cap (0 = all)
+                <input name="legacy_row_limit" type="number" value="250" min="0" />
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary">Compile Schema &amp; Create Project</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Active Project Snapshot &amp; Hygiene Audit</h2>
+          <div id="studio-overview" class="muted">Select or bootstrap a project to view its compiled LinkML schema, Rulebook v1.0, and Ontology Hygiene Audit.</div>
+        </div>
+      </div>
+
+      <div class="grid-2 mt-16">
+        <div class="card">
+          <h3>Compiled LinkML Schema (Auto-Generated)</h3>
+          <pre id="studio-linkml" class="code-box">No active project.</pre>
+        </div>
+        <div class="card">
+          <h3>Seeded Rulebook v1.0 &amp; Ontology Change Proposals</h3>
+          <pre id="studio-rulebook" class="code-box small-box">No active project.</pre>
+          <form id="proposal-form" class="stack mt-12">
+            <h4>Flag Ontology Gap / Synonym / Polysemy</h4>
+            <div class="grid-2-tight">
+              <select name="proposal_type">
+                <option value="missing_term">Missing Term</option>
+                <option value="synonym">New Synonym</option>
+                <option value="polysemy">Polysemy Split</option>
+                <option value="hygiene_fix">Hygiene Fix</option>
+              </select>
+              <input name="target_curie" type="text" placeholder="Optional CURIE (e.g. TOSO:0000099)" />
+            </div>
+            <input name="proposed_label" type="text" required placeholder="Proposed term or synonym label" />
+            <input name="rationale" type="text" required placeholder="Biological rationale / evidence summary" />
+            <button type="submit" class="btn btn-secondary">Log Proposal for Ontology Maintainers</button>
+          </form>
+          <div id="proposal-list" class="mt-12"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. CORPUS & PIPELINE -->
+    <section id="tab-corpus" class="workspace">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Drop / Upload PDFs (SHA-256 Deduplicated)</h2>
+          <form id="pdf-upload-form" class="stack">
+            <div id="dropzone" class="dropzone">
+              <p>Drop a PDF here or choose a file</p>
+              <input id="pdf-file-input" name="file" type="file" accept=".pdf" required />
+            </div>
+            <div class="grid-2-tight">
+              <input name="expected_doi" type="text" placeholder="Optional expected DOI (for mismatch check)" />
+              <input name="expected_title" type="text" placeholder="Optional expected title (for mismatch check)" />
+            </div>
+            <button type="submit" class="btn btn-primary">Ingest &amp; Parse PDF</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Literature Discovery (OpenAlex &amp; Deep Research)</h2>
+          <div class="stack">
+            <form id="openalex-form" class="row">
+              <input id="openalex-query" type="text" placeholder="e.g. Coleoptera karyotype sex chromosomes" required />
+              <button type="submit" class="btn btn-secondary">Search OpenAlex</button>
+            </form>
+            <form id="deep-research-form" class="stack">
+              <textarea id="deep-research-text" rows="3" placeholder="Paste ChatGPT Pro / Claude / Gemini Deep Research output with DOIs..."></textarea>
+              <button type="submit" class="btn btn-secondary">Extract DOIs from Deep Research Report</button>
+            </form>
+            <div id="search-results" class="results-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row-between">
+          <h2>Ingested Corpus</h2>
+          <button id="refresh-docs-btn" class="btn btn-ghost">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Filename &amp; Title</th>
+                <th>SHA-256</th>
+                <th>Pages</th>
+                <th>Mismatch</th>
+                <th>OCR</th>
+                <th>Claims</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="docs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. SPLIT-PANE VERIFICATION WORKBENCH -->
+    <section id="tab-workbench" class="workspace">
+      <div class="workbench-layout">
+        <aside class="wb-queue card">
+          <div class="row-between">
+            <h3>Review Queue</h3>
+            <span id="queue-count" class="pill">0</span>
+          </div>
+          <select id="queue-filter" class="mt-8">
+            <option value="">All Statuses</option>
+            <option value="needs_review">Needs Review</option>
+            <option value="machine_draft">Machine Draft</option>
+            <option value="legacy_curated">Legacy Curated</option>
+            <option value="human_verified">Human Verified</option>
+            <option value="human_edited">Human Edited</option>
+            <option value="conflicting_lit">Conflicting Literature</option>
+            <option value="rejected">Rejected</option>
+          </select>
+          <div id="queue-list" class="queue-list mt-8"></div>
+        </aside>
+
+        <div class="wb-pdf card">
+          <div class="row-between">
+            <h3 id="pdf-pane-title">Source PDF Evidence</h3>
+            <a id="open-raw-pdf" class="btn btn-ghost hidden" target="_blank" rel="noopener">Open Full PDF</a>
+          </div>
+          <div id="quote-banner" class="quote-banner hidden"></div>
+          <div id="pdf-render-wrap" class="pdf-render-wrap">
+            <p class="muted">Select a record from the queue to inspect its highlighted source PDF page.</p>
+          </div>
+        </div>
+
+        <div class="wb-card card">
+          <h3>Verification Card</h3>
+          <div id="wb-detail" class="muted">Select a record to verify, edit, or flag. Shortcuts: <code>A</code> Confirm, <code>C</code> Conflicting, <code>X</code> Reject.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. QUALITY & COMPLIANCE LAB -->
+    <section id="tab-quality" class="workspace">
+      <div class="kpi-grid" id="compliance-kpis"></div>
+      <div class="grid-2 mt-16">
+        <div class="card">
+          <h3>Deterministic Hook Pass / Fail Breakdown</h3>
+          <div id="hook-breakdown" class="muted">No hook results yet.</div>
+        </div>
+        <div class="card">
+          <h3>Append-Only Hash-Chained Audit Ledger</h3>
+          <div id="audit-ledger" class="results-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. EXPLORER & EXPORTS -->
+    <section id="tab-explorer" class="workspace">
+      <div class="card">
+        <div class="row-between wrap">
+          <div class="row">
+            <input id="explorer-search" type="text" placeholder="Filter by species or DOI..." />
+            <select id="explorer-verif">
+              <option value="">All Epistemic States</option>
+              <option value="ValidatedByHuman">ValidatedByHuman only</option>
+              <option value="PredictedByMachine">PredictedByMachine only</option>
+              <option value="Unverified">Legacy Unverified only</option>
+            </select>
+            <button id="explorer-refresh" class="btn btn-secondary">Filter</button>
+          </div>
+          <div class="row">
+            <button id="export-full-btn" class="btn btn-primary">Export Full Release</button>
+            <button id="export-verified-btn" class="btn btn-secondary">Export Verified-Only Release</button>
+          </div>
+        </div>
+        <div id="export-links" class="export-links hidden mt-12"></div>
+        <div class="table-wrap mt-12">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Printed Name (Verbatim)</th>
+                <th>Status</th>
+                <th>Epistemic Wall</th>
+                <th>Signal</th>
+                <th>Traits (5-State)</th>
+                <th>DOI / Citation</th>
+                <th>Curator</th>
+              </tr>
+            </thead>
+            <tbody id="explorer-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. COMPUTE & MODEL HUB -->
+    <section id="tab-compute" class="workspace">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Local Hardware &amp; Official Subscription CLIs</h2>
+          <div id="hardware-box" class="info-box"></div>
+          <h3 class="mt-16">Official Subscription CLIs (BYO $200/mo Plans)</h3>
+          <p class="muted">Uses your already-authenticated official CLIs (<code>claude</code>, <code>codex</code>, <code>gemini</code>) with quota-aware pacing—zero password scraping.</p>
+          <div id="cli-cards" class="stack mt-8"></div>
+        </div>
+
+        <div class="card">
+          <h2>OS Keychain API Vault</h2>
+          <p class="muted">Keys are stored encrypted in your macOS Keychain / OS Credential Manager—never saved in plaintext config files.</p>
+          <div id="keychain-status" class="row wrap mt-8"></div>
+          <form id="keychain-form" class="stack mt-12">
+            <div class="grid-2-tight">
+              <select name="vendor">
+                <option value="anthropic">Anthropic API</option>
+                <option value="openai">OpenAI API</option>
+                <option value="gemini">Google Gemini API</option>
+                <option value="openrouter">OpenRouter</option>
+              </select>
+              <input name="api_key" type="password" placeholder="Paste API key (blank to delete)" />
+            </div>
+            <button type="submit" class="btn btn-secondary">Save to OS Keychain</button>
+          </form>
+
+          <h2 class="mt-24">Dual-Extraction Role Routing &amp; Budget</h2>
+          <form id="routing-form" class="stack mt-8">
+            <div class="grid-2-tight">
+              <label>Extractor A (Primary)
+                <select name="extractor_a" id="route-ext-a">
+                  <option value="demo_heuristic">Built-in Demo Extractor (Offline)</option>
+                  <option value="local_mlx">Local MLX / Ollama / LAN Mac</option>
+                  <option value="cli_claude">Claude Max (claude CLI)</option>
+                  <option value="cli_codex">ChatGPT Pro (codex CLI)</option>
+                  <option value="cli_gemini">Google AI (gemini CLI)</option>
+                  <option value="api_anthropic">Anthropic API (Keychain)</option>
+                  <option value="api_openai">OpenAI API (Keychain)</option>
+                  <option value="api_gemini">Gemini API (Keychain)</option>
+                </select>
+              </label>
+              <label>Extractor B (Independent Second Pass)
+                <select name="extractor_b" id="route-ext-b">
+                  <option value="none">Disabled (Single Pass)</option>
+                  <option value="local_mlx">Local M4 Max MLX / Ollama (Recommended)</option>
+                  <option value="cli_codex">ChatGPT Pro (codex CLI)</option>
+                  <option value="cli_gemini">Google AI (gemini CLI)</option>
+                  <option value="cli_claude">Claude Max (claude CLI)</option>
+                  <option value="api_gemini">Gemini API (Keychain)</option>
+                  <option value="api_openai">OpenAI API (Keychain)</option>
+                  <option value="api_anthropic">Anthropic API (Keychain)</option>
+                  <option value="demo_heuristic">Built-in Demo Extractor</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid-2-tight">
+              <label>Local / LAN Server URL (MLX / Ollama)
+                <input name="local_base_url" id="route-local-url" type="text" value="http://127.0.0.1:8080/v1" />
+              </label>
+              <label>Local Model ID
+                <input name="local_model_id" id="route-local-model" type="text" value="mlx-community/Qwen2.5-32B-Instruct-4bit" />
+              </label>
+            </div>
+            <label>Hard API Spend Cap (USD)
+              <input name="budget_limit_usd" id="route-budget" type="number" step="0.5" value="25" />
+            </label>
+            <button type="submit" class="btn btn-primary">Save Routing Configuration</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

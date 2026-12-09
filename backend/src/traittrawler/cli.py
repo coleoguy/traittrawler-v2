@@ -27,6 +27,11 @@ def main() -> int:
 
     sub.add_parser("detect-compute", help="Inspect local Apple Silicon hardware, CLIs, and API keys")
 
+    p_srv = sub.add_parser("serve", help="Launch the TraitTrawler 2.0 local web GUI & API server")
+    p_srv.add_argument("--data-dir", default="~/.traittrawler-v2", help="Local database & blob directory")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8420, help="Bind port (default 8420)")
+
     args = parser.parse_args()
 
     if args.cmd == "inspect-ontology":
@@ -60,6 +65,16 @@ def main() -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.cmd == "serve":
+        import uvicorn
+
+        from traittrawler.api.app import create_app
+
+        app = create_app(data_dir=args.data_dir)
+        print(f"TraitTrawler 2.0 GUI -> http://{args.host}:{args.port}")
+        uvicorn.run(app, host=args.host, port=args.port)
         return 0
 
     return 1
