@@ -16,6 +16,7 @@ from traittrawler.core.models import (
     CurationReview,
     Document,
     EvidenceAnchor,
+    RawClaim,
     ValidationResult,
 )
 from traittrawler.core.types import (
@@ -99,6 +100,7 @@ class SingleWriter:
         hook_results: list[HookResult],
         *,
         force_review_on_soft_fail: bool = True,
+        raw_claims: list[dict[str, Any]] | None = None,
     ) -> CommitOutcome:
         """Commit an AI-extracted claim under the strict MachineObservation / PredictedByMachine wall."""
         if claim.signal_type == SignalType.LEGACY_CURATED:
@@ -190,6 +192,20 @@ class SingleWriter:
                     severity=hr.severity.value,
                     verdict=hr.verdict.value,
                     reason=hr.reason,
+                )
+            )
+
+        for rc in raw_claims or []:
+            session.add(
+                RawClaim(
+                    record_id=record.id,
+                    extractor_role=str(rc.get("extractor_role", "extractor_a")),
+                    model_id=str(rc.get("model_id", "")),
+                    printed_name=str(rc.get("printed_name", claim.taxon.printed_name)),
+                    page_number=int(rc.get("page_number", 1)),
+                    verbatim_quote=str(rc.get("verbatim_quote", "")),
+                    trait_payload=dict(rc.get("trait_payload") or {}),
+                    raw_confidence=rc.get("raw_confidence"),
                 )
             )
 

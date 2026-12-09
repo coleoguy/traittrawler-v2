@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -144,12 +146,22 @@ class CloudAPIProvider(ModelProvider):
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
+        if req.image_paths:
+            content: Any = []
+            for img_p in req.image_paths:
+                b64 = base64.b64encode(Path(img_p).read_bytes()).decode("ascii")
+                content.append(
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+                )
+            content.append({"type": "text", "text": req.user_prompt})
+        else:
+            content = req.user_prompt
         payload: dict[str, Any] = {
             "model": self.model_id,
             "max_tokens": req.max_tokens,
             "temperature": req.temperature,
             "system": req.system_prompt,
-            "messages": [{"role": "user", "content": req.user_prompt}],
+            "messages": [{"role": "user", "content": content}],
         }
         with httpx.Client(timeout=self.timeout) as client:
             r = client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
@@ -168,13 +180,20 @@ class CloudAPIProvider(ModelProvider):
             else "https://api.openai.com/v1/chat/completions"
         )
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        if req.image_paths:
+            content: Any = [{"type": "text", "text": req.user_prompt}]
+            for img_p in req.image_paths:
+                b64 = base64.b64encode(Path(img_p).read_bytes()).decode("ascii")
+                content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+        else:
+            content = req.user_prompt
         payload: dict[str, Any] = {
             "model": self.model_id,
             "temperature": req.temperature,
             "max_tokens": req.max_tokens,
             "messages": [
                 {"role": "system", "content": req.system_prompt},
-                {"role": "user", "content": req.user_prompt},
+                {"role": "user", "content": content},
             ],
         }
         if req.json_schema is not None:
@@ -191,9 +210,13 @@ class CloudAPIProvider(ModelProvider):
 
     def _call_gemini(self, api_key: str, req: ModelRequest) -> tuple[str, int, int]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_id}:generateContent"
+        parts: list[dict[str, Any]] = [{"text": req.user_prompt}]
+        for img_p in req.image_paths:
+            b64 = base64.b64encode(Path(img_p).read_bytes()).decode("ascii")
+            parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
         payload: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": req.system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": req.user_prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": req.temperature, "maxOutputTokens": req.max_tokens},
         }
         if req.json_schema is not None:

@@ -1,25 +1,31 @@
-"""TraitTrawler 2.0 FastAPI application — serves REST API, PDF highlight renderer, and 6-workspace GUI."""
+"""TraitTrawler 2.0 FastAPI application — REST API, SSE job stream, PDF/crop renderer, and 6-workspace GUI."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import tempfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 
 from traittrawler.bootstrap.legacy_importer import import_legacy_spreadsheet
-from traittrawler.bootstrap.ontology_compiler import compile_linkml_from_ontology
+from traittrawler.bootstrap.ontology_compiler import (
+    compile_linkml_from_ontology,
+    select_default_trait_roots,
+)
 from traittrawler.bootstrap.ontology_loader import (
     OntologyGraph,
+    audit_ontology_hygiene,
     fetch_and_pin_ols4,
     load_ontology,
 )
@@ -34,24 +40,27 @@ from traittrawler.core.models import (
     EvidenceAnchor,
     OntologyProposal,
     OntologySnapshot,
+    PipelineJob,
     Project,
+    RawClaim,
     RulebookVersion,
     SchemaVersion,
     ValidationResult,
 )
-from traittrawler.core.types import (
-    TraitValue,
-)
+from traittrawler.core.types import TraitValue
 from traittrawler.core.writer import SingleWriter, WritePolicyError
 from traittrawler.export.releases import build_release_bundle
+from traittrawler.grounding.taxonomy import TaxonomyResolver, resolve_project_records_taxonomy
 from traittrawler.ingest.acquisition import (
     LiteratureCandidate,
     fetch_oa_pdf_cascade,
     import_deep_research_report,
     search_openalex,
 )
+from traittrawler.ingest.ocr import AppleVisionOCR, run_ocr_on_document
 from traittrawler.ingest.pdf_parser import ingest_pdf_into_db
 from traittrawler.pipeline.extractors import run_document_extraction_pipeline
+from traittrawler.pipeline.queue import BackgroundJobManager
 from traittrawler.providers.base import (
     ModelProvider,
     ModelRequest,
@@ -84,7 +93,6 @@ class _HeuristicDemoProvider(ModelProvider):
         )
 
     def complete(self, request: ModelRequest) -> ModelResponse:
-        # Extract species + karyotype mentions directly from the page window text
         records: list[dict[str, Any]] = []
         current_page = 1
         for block in re.split(r"--- PAGE (\d+) ---", request.user_prompt):
@@ -98,7 +106,8 @@ class _HeuristicDemoProvider(ModelProvider):
                 sp_m = re.search(r"\b([A-Z][a-z]{2,}\s+[a-z]{3,})\b", s)
                 dip_m = re.search(r"2n\s*=\s*(\d+)", s, re.I)
                 scs_m = re.search(r"\b(XYp|neo-?XY|XY|ZW|X0|XO|Z0|ZO|TSD|GSD|ESD)\b", s)
-                if sp_m and (dip_m or scs_m):
+                sleep_m = re.search(r"(\d+(?:\.\d+)?)\s*(?:h/day|h d-1|hours? per day|hours? of sleep)", s, re.I)
+                if sp_m and (dip_m or scs_m or sleep_m):
                     traits: dict[str, Any] = {}
                     if dip_m:
                         dip = int(dip_m.group(1))
@@ -137,6 +146,14 @@ class _HeuristicDemoProvider(ModelProvider):
                             "value": scs_val,
                             "ontology_curie": curie_map.get(scs_val.upper()),
                         }
+                    if sleep_m:
+                        hrs = float(sleep_m.group(1))
+                        traits["total_sleep_hours_per_day"] = {
+                            "state": "reported",
+                            "value": str(hrs),
+                            "numeric_value": hrs,
+                            "unit": "h/day",
+                        }
                     records.append(
                         {
                             "printed_name": sp_m.group(1),
@@ -168,8 +185,9 @@ class RoutingConfigRequest(BaseModel):
     budget_limit_usd: float | None = 25.0
     local_base_url: str = "http://127.0.0.1:8080/v1"
     local_model_id: str = "mlx-community/Qwen2.5-32B-Instruct-4bit"
-    extractor_a: str = "demo_heuristic"  # demo_heuristic | local_mlx | cli_claude | cli_codex | cli_gemini | api_anthropic | api_openai | api_gemini
+    extractor_a: str = "demo_heuristic"
     extractor_b: str = "none"
+    figure_vision: str = "none"
     cloud_models: dict[str, str] = Field(
         default_factory=lambda: {
             "anthropic": "claude-sonnet-4-20250514",
@@ -197,6 +215,11 @@ class ProposalRequest(BaseModel):
     proposed_by: str = "curator"
 
 
+class RulebookUpdateRequest(BaseModel):
+    markdown_body: str
+    actor: str = "curator"
+
+
 class OpenAlexSearchRequest(BaseModel):
     query: str
     max_results: int = 15
@@ -216,6 +239,19 @@ class FetchOARequest(BaseModel):
 class ExtractDocumentRequest(BaseModel):
     use_demo_extractor: bool = False
     enable_dual_extraction: bool = True
+    enable_figure_vision: bool = True
+
+
+class EnqueueJobRequest(BaseModel):
+    job_type: str  # batch_extract | batch_ocr | resolve_taxonomy
+    document_shas: list[str] = Field(default_factory=list)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class ResolveTaxonomyRequest(BaseModel):
+    offline: bool = False
+    kingdom: str | None = None
+    limit: int = 200
 
 
 class ExportReleaseRequest(BaseModel):
@@ -268,7 +304,7 @@ def create_app(
             return CloudAPIProvider(vendor=vendor, model_id=model_id, vault=vault)
         raise HTTPException(status_code=400, detail=f"Unknown provider kind: {kind}")
 
-    def _build_router(*, force_demo: bool = False) -> UniversalModelRouter:
+    def _build_router(force_demo: bool = False) -> UniversalModelRouter:
         router = UniversalModelRouter(budget_limit_usd=routing_state.budget_limit_usd)
         if force_demo:
             router.assign(PipelineRole.EXTRACTOR_A, _HeuristicDemoProvider())
@@ -278,14 +314,24 @@ def create_app(
         prov_b = _build_provider(routing_state.extractor_b)
         if prov_b is not None:
             router.assign(PipelineRole.EXTRACTOR_B, prov_b)
+        prov_v = _build_provider(routing_state.figure_vision)
+        if prov_v is not None:
+            router.assign(PipelineRole.FIGURE_VISION, prov_v)
         return router
+
+    jobs = BackgroundJobManager(
+        db=db,
+        blob_store=blobs,
+        data_dir=root,
+        router_factory=_build_router,
+    )
 
     def _load_project_ontology(snap: OntologySnapshot | None) -> OntologyGraph | None:
         if snap is None:
             return None
         return OntologyGraph.model_validate(snap.classes_json)
 
-    app = FastAPI(title="TraitTrawler 2.0", version="2.0.0a1")
+    app = FastAPI(title="TraitTrawler 2.0", version="2.0.0a2")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -318,6 +364,7 @@ def create_app(
         )
         return {
             "hardware": hw.model_dump(),
+            "apple_vision_ocr": AppleVisionOCR.is_available(),
             "local_server": local_probe.model_dump(),
             "subscription_clis": [c.model_dump() for c in clis],
             "keychain_api_keys": api_keys,
@@ -342,6 +389,50 @@ def create_app(
         return {"status": "updated", "routing": routing_state.model_dump()}
 
     # -------------------- Projects & Ontology-First Bootstrap --------------------
+    @app.post("/api/projects/preview-ontology")
+    async def preview_ontology(
+        builtin_snapshot: str = Form("toso-2026-05-18"),
+        ols4_url: str = Form(""),
+        ontology_file: UploadFile | None = File(None),
+    ) -> dict[str, Any]:
+        """Inspect an ontology's top-level branches & hygiene before compiling a project."""
+        with tempfile.TemporaryDirectory() as tmpd:
+            tmp_path = Path(tmpd)
+            if ontology_file is not None and ontology_file.filename:
+                ont_path = tmp_path / ontology_file.filename
+                ont_path.write_bytes(await ontology_file.read())
+                graph = load_ontology(ont_path)
+            elif ols4_url.strip():
+                graph = fetch_and_pin_ols4(ols4_url.strip(), tmp_path / "ols4_preview")
+            else:
+                cand_dir = snap_dir / builtin_snapshot.strip()
+                if not cand_dir.exists():
+                    raise HTTPException(status_code=404, detail=f"Snapshot {builtin_snapshot!r} not found.")
+                graph = load_ontology(cand_dir)
+
+        defaults = set(select_default_trait_roots(graph))
+        hygiene = audit_ontology_hygiene(graph)
+        branches = []
+        for root_term in graph.root_terms():
+            desc_terms = graph.descendants_of(root_term.curie)
+            branches.append(
+                {
+                    "curie": root_term.curie,
+                    "label": root_term.label or root_term.curie,
+                    "definition": root_term.definition,
+                    "descendant_count": len(desc_terms),
+                    "default_selected": root_term.curie in defaults,
+                }
+            )
+        return {
+            "ontology_id": graph.ontology_id,
+            "title": graph.title,
+            "version_label": graph.version_label,
+            "class_count": len(graph.terms),
+            "branches": branches,
+            "hygiene_report": hygiene.model_dump(),
+        }
+
     @app.get("/api/projects")
     def list_projects() -> list[dict[str, Any]]:
         with db.session() as sess:
@@ -384,13 +475,18 @@ def create_app(
         trait_description: str = Form(""),
         builtin_snapshot: str = Form("toso-2026-05-18"),
         ols4_url: str = Form(""),
+        selected_roots_json: str = Form(""),
         import_legacy_rows: bool = Form(True),
         legacy_row_limit: int = Form(250),
         ontology_file: UploadFile | None = File(None),
         spreadsheet_file: UploadFile | None = File(None),
     ) -> dict[str, Any]:
         slug_base = _slugify(name)
-        graph: OntologyGraph | None = None
+        selected_roots: list[str] | None = None
+        if selected_roots_json.strip():
+            parsed_roots = json.loads(selected_roots_json)
+            if isinstance(parsed_roots, list) and parsed_roots:
+                selected_roots = [str(x) for x in parsed_roots]
 
         with tempfile.TemporaryDirectory() as tmpd:
             tmp_path = Path(tmpd)
@@ -431,11 +527,11 @@ def create_app(
             compiled = compile_linkml_from_ontology(
                 graph,
                 project_slug=slug_base,
+                selected_root_curies=selected_roots,
                 extra_slots=extra_slots,
             )
 
             with db.session() as sess:
-                # Ensure unique slug
                 slug = slug_base
                 suffix = 2
                 while sess.execute(select(Project).where(Project.slug == slug)).scalar_one_or_none() is not None:
@@ -467,28 +563,34 @@ def create_app(
                 sess.add(snap_row)
                 sess.flush()
 
-                schema_row = SchemaVersion(
-                    project_id=proj.id,
-                    version="1.0.0",
-                    ontology_snapshot_id=snap_row.id,
-                    linkml_yaml=compiled.linkml_yaml,
-                    json_schema=compiled.json_schema,
-                    content_sha256=compiled.content_sha256,
-                    is_active=True,
+                sess.add(
+                    SchemaVersion(
+                        project_id=proj.id,
+                        version="1.0.0",
+                        ontology_snapshot_id=snap_row.id,
+                        linkml_yaml=compiled.linkml_yaml,
+                        json_schema=compiled.json_schema,
+                        content_sha256=compiled.content_sha256,
+                        is_active=True,
+                    )
                 )
-                sess.add(schema_row)
-
-                rb_row = RulebookVersion(
-                    project_id=proj.id,
-                    version="1.0.0",
-                    markdown_body=compiled.rulebook_markdown,
-                    rules_json=compiled.rulebook_rules,
-                    gate_status="active",
+                sess.add(
+                    RulebookVersion(
+                        project_id=proj.id,
+                        version="1.0.0",
+                        markdown_body=compiled.rulebook_markdown,
+                        rules_json=compiled.rulebook_rules,
+                        gate_status="active",
+                    )
                 )
-                sess.add(rb_row)
 
                 legacy_summary = None
-                if ss_temp_path is not None and ss_profile is not None and import_legacy_rows and ss_profile.detected_taxon_column:
+                if (
+                    ss_temp_path is not None
+                    and ss_profile is not None
+                    and import_legacy_rows
+                    and ss_profile.detected_taxon_column
+                ):
                     trait_cols = [
                         c.name for c in ss_profile.columns if c.inferred_role in {"numeric_trait", "categorical_trait"}
                     ]
@@ -537,12 +639,12 @@ def create_app(
                 .where(SchemaVersion.project_id == project_id, SchemaVersion.is_active.is_(True))
                 .limit(1)
             ).scalar_one_or_none()
-            rb = sess.execute(
+            rbs = sess.execute(
                 select(RulebookVersion)
                 .where(RulebookVersion.project_id == project_id)
                 .order_by(desc(RulebookVersion.created_at))
-                .limit(1)
-            ).scalar_one_or_none()
+            ).scalars().all()
+            rb = rbs[0] if rbs else None
             proposals = sess.execute(
                 select(OntologyProposal)
                 .where(OntologyProposal.project_id == project_id)
@@ -552,7 +654,7 @@ def create_app(
                 select(AuditEvent)
                 .where(AuditEvent.project_id == project_id)
                 .order_by(desc(AuditEvent.seq))
-                .limit(20)
+                .limit(25)
             ).scalars().all()
 
             return {
@@ -588,7 +690,9 @@ def create_app(
                 ),
                 "rulebook": (
                     {
+                        "id": rb.id,
                         "version": rb.version,
+                        "version_count": len(rbs),
                         "gate_status": rb.gate_status,
                         "markdown_body": rb.markdown_body,
                         "slots": rb.rules_json.get("slots", []),
@@ -623,6 +727,39 @@ def create_app(
                 ],
             }
 
+    @app.post("/api/projects/{project_id}/rulebook")
+    def save_new_rulebook_version(project_id: str, req: RulebookUpdateRequest) -> dict[str, Any]:
+        with db.session() as sess:
+            if sess.get(Project, project_id) is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            existing = sess.execute(
+                select(RulebookVersion)
+                .where(RulebookVersion.project_id == project_id)
+                .order_by(desc(RulebookVersion.created_at))
+            ).scalars().all()
+            next_minor = len(existing)
+            new_ver = f"1.{next_minor}.0"
+            prev_rules = existing[0].rules_json if existing else {}
+            rb = RulebookVersion(
+                project_id=project_id,
+                version=new_ver,
+                markdown_body=req.markdown_body,
+                rules_json=prev_rules,
+                gate_status="active",
+            )
+            sess.add(rb)
+            sess.flush()
+            writer._append_audit(
+                sess,
+                project_id=project_id,
+                event_type="rulebook_version_saved",
+                actor=req.actor,
+                entity_type="rulebook_version",
+                entity_id=rb.id,
+                payload={"version": new_ver, "chars": len(req.markdown_body)},
+            )
+            return {"id": rb.id, "version": new_ver}
+
     @app.post("/api/projects/{project_id}/ontology-proposals")
     def create_ontology_proposal(project_id: str, req: ProposalRequest) -> dict[str, Any]:
         with db.session() as sess:
@@ -642,7 +779,7 @@ def create_app(
             sess.flush()
             return {"id": p.id, "status": p.status}
 
-    # -------------------- Corpus, Acquisition & Extraction --------------------
+    # -------------------- Corpus, Multi-PDF Upload, OCR, Taxonomy & Jobs --------------------
     @app.get("/api/projects/{project_id}/documents")
     def list_documents(project_id: str) -> list[dict[str, Any]]:
         with db.session() as sess:
@@ -709,6 +846,137 @@ def create_app(
                     "ocr_required": doc.ocr_required,
                 }
 
+    @app.post("/api/projects/{project_id}/documents/upload-batch")
+    async def upload_pdf_batch(
+        project_id: str,
+        files: list[UploadFile] = File(...),
+    ) -> dict[str, Any]:
+        """Drag-and-drop multi-PDF batch uploader with SHA-256 deduplication and OCR flagging."""
+        ingested: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        with tempfile.TemporaryDirectory() as tmpd:
+            tmp_dir = Path(tmpd)
+            with db.session() as sess:
+                if sess.get(Project, project_id) is None:
+                    raise HTTPException(status_code=404, detail="Project not found.")
+                for f in files:
+                    if not f.filename or not f.filename.lower().endswith(".pdf"):
+                        skipped.append(f.filename or "unnamed")
+                        continue
+                    tmp_pdf = tmp_dir / Path(f.filename).name
+                    tmp_pdf.write_bytes(await f.read())
+                    doc = ingest_pdf_into_db(
+                        sess,
+                        blob_store=blobs,
+                        project_id=project_id,
+                        pdf_path=tmp_pdf,
+                    )
+                    ingested.append(
+                        {
+                            "sha256": doc.sha256,
+                            "original_filename": doc.original_filename,
+                            "page_count": doc.page_count,
+                            "ocr_required": doc.ocr_required,
+                        }
+                    )
+        return {"ingested_count": len(ingested), "skipped": skipped, "documents": ingested}
+
+    @app.post("/api/projects/{project_id}/documents/{sha256}/ocr")
+    def api_run_ocr(project_id: str, sha256: str) -> dict[str, Any]:
+        with db.session() as sess:
+            try:
+                pages = run_ocr_on_document(
+                    sess,
+                    blob_store=blobs,
+                    document_sha256=sha256,
+                    cache_dir=root / "bin",
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "document_sha256": sha256,
+                "pages_ocr_processed": len(pages),
+                "total_chars": sum(len(p.clean_text) for p in pages),
+            }
+
+    @app.post("/api/projects/{project_id}/resolve-taxonomy")
+    def api_resolve_taxonomy(project_id: str, req: ResolveTaxonomyRequest) -> dict[str, Any]:
+        resolver = TaxonomyResolver(cache_path=root / "taxonomy_cache.json", offline=req.offline)
+        with db.session() as sess:
+            summary = resolve_project_records_taxonomy(
+                sess,
+                project_id=project_id,
+                resolver=resolver,
+                kingdom=req.kingdom,
+                limit=req.limit,
+            )
+            return summary.__dict__
+
+    @app.post("/api/projects/{project_id}/jobs")
+    def api_enqueue_job(project_id: str, req: EnqueueJobRequest) -> dict[str, Any]:
+        if req.job_type not in {"batch_extract", "batch_ocr", "resolve_taxonomy"}:
+            raise HTTPException(status_code=400, detail=f"Unsupported job_type: {req.job_type}")
+        return jobs.enqueue(
+            project_id=project_id,
+            job_type=req.job_type,
+            document_shas=req.document_shas,
+            options=req.options,
+        )
+
+    @app.get("/api/projects/{project_id}/jobs")
+    def api_list_jobs(project_id: str) -> list[dict[str, Any]]:
+        with db.session() as sess:
+            rows = sess.execute(
+                select(PipelineJob)
+                .where(PipelineJob.project_id == project_id)
+                .order_by(desc(PipelineJob.created_at))
+                .limit(25)
+            ).scalars().all()
+            return [jobs.serialize_job(j) for j in rows]
+
+    @app.post("/api/jobs/{job_id}/pause")
+    def api_pause_job(job_id: str) -> dict[str, Any]:
+        try:
+            return jobs.pause(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/resume")
+    def api_resume_job(job_id: str) -> dict[str, Any]:
+        try:
+            return jobs.resume(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def api_cancel_job(job_id: str) -> dict[str, Any]:
+        try:
+            return jobs.cancel(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/jobs/stream")
+    async def api_stream_jobs(project_id: str) -> StreamingResponse:
+        """Live Server-Sent Events stream of background job progress."""
+
+        async def _gen() -> AsyncIterator[str]:
+            last_payload = ""
+            for _ in range(180):  # ~3 min max stream cycle before clean client reconnect
+                with db.session() as sess:
+                    rows = sess.execute(
+                        select(PipelineJob)
+                        .where(PipelineJob.project_id == project_id)
+                        .order_by(desc(PipelineJob.created_at))
+                        .limit(10)
+                    ).scalars().all()
+                    payload = json.dumps([jobs.serialize_job(j) for j in rows])
+                if payload != last_payload:
+                    yield f"data: {payload}\n\n"
+                    last_payload = payload
+                await asyncio.sleep(1.0)
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
     @app.post("/api/projects/{project_id}/search/openalex")
     def api_search_openalex(project_id: str, req: OpenAlexSearchRequest) -> dict[str, Any]:
         results = search_openalex(req.query, max_results=req.max_results)
@@ -761,6 +1029,7 @@ def create_app(
             ).scalar_one_or_none()
             ont = _load_project_ontology(snap)
             router = _build_router(force_demo=req.use_demo_extractor)
+            tax = TaxonomyResolver(cache_path=root / "taxonomy_cache.json", offline=req.use_demo_extractor)
             runner = HookRunner(extra_hooks=[hook_karyotype_2n_hac_arithmetic])
             outcomes = run_document_extraction_pipeline(
                 sess,
@@ -768,9 +1037,12 @@ def create_app(
                 document_sha256=sha256,
                 router=router,
                 ontology=ont,
+                taxonomy=tax,
                 hook_runner=runner,
                 writer=writer,
+                blob_store=blobs,
                 enable_dual_extraction=req.enable_dual_extraction,
+                enable_figure_vision=req.enable_figure_vision,
             )
             return {
                 "document_sha256": sha256,
@@ -787,7 +1059,7 @@ def create_app(
                 ],
             }
 
-    # -------------------- PDF Streaming & Highlighted Page Renderer --------------------
+    # -------------------- PDF Streaming, Highlight Renderer & Figure Crops --------------------
     @app.get("/api/documents/{sha256}/pdf")
     def stream_pdf(sha256: str) -> FileResponse:
         with db.session() as sess:
@@ -796,6 +1068,14 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Document not found.")
             path = blobs.resolve(doc.blob_relpath, verify_sha256=doc.sha256)
             return FileResponse(path, media_type="application/pdf", filename=doc.original_filename)
+
+    @app.get("/api/blobs/{relpath:path}")
+    def stream_blob(relpath: str) -> FileResponse:
+        try:
+            path = blobs.resolve(relpath)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path)
 
     @app.get("/api/documents/{sha256}/page/{page_num}/render")
     def render_highlighted_page(
@@ -866,6 +1146,9 @@ def create_app(
                     .where(CurationReview.record_id == r.id)
                     .order_by(desc(CurationReview.reviewed_at))
                 ).scalars().all()
+                raws = sess.execute(
+                    select(RawClaim).where(RawClaim.record_id == r.id)
+                ).scalars().all()
                 out.append(
                     {
                         "id": r.id,
@@ -896,10 +1179,24 @@ def create_app(
                                 "context_before_10w": a.context_before_10w,
                                 "context_after_10w": a.context_after_10w,
                                 "bbox_json": a.bbox_json,
+                                "crop_blob_path": a.crop_blob_path,
                                 "grounding_mode": a.grounding_mode,
                                 "grounding_score": a.grounding_score,
                             }
                             for a in anchors
+                        ],
+                        "raw_claims": [
+                            {
+                                "id": rc.id,
+                                "extractor_role": rc.extractor_role,
+                                "model_id": rc.model_id,
+                                "printed_name": rc.printed_name,
+                                "page_number": rc.page_number,
+                                "verbatim_quote": rc.verbatim_quote,
+                                "trait_payload": rc.trait_payload,
+                                "raw_confidence": rc.raw_confidence,
+                            }
+                            for rc in raws
                         ],
                         "validation_results": [
                             {
@@ -959,6 +1256,7 @@ def create_app(
             by_signal: dict[str, int] = {}
             with_citation = 0
             with_grounded_anchor = 0
+            with_ncbi = 0
 
             for r in recs:
                 by_status[r.curation_status] = by_status.get(r.curation_status, 0) + 1
@@ -966,6 +1264,8 @@ def create_app(
                 by_signal[r.signal_type] = by_signal.get(r.signal_type, 0) + 1
                 if (r.primary_doi or "").strip() or (r.primary_citation or "").strip():
                     with_citation += 1
+                if r.ncbi_taxid is not None:
+                    with_ncbi += 1
                 anch = sess.execute(
                     select(EvidenceAnchor).where(EvidenceAnchor.record_id == r.id)
                 ).scalars().all()
@@ -989,6 +1289,7 @@ def create_app(
                 "by_signal_type": by_signal,
                 "citation_compliance_rate": round(with_citation / total, 4) if total else 1.0,
                 "quote_grounding_rate": round(with_grounded_anchor / total, 4) if total else 1.0,
+                "ncbi_taxid_rate": round(with_ncbi / total, 4) if total else 1.0,
                 "hook_summary": hook_summary,
             }
 

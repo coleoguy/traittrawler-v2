@@ -46,7 +46,7 @@
           <p class="muted">
             Start from a pinned ontology (OLS4 URL, <code>.obo</code>, <code>.owl</code>, or working <code>.tsv</code>)—optionally paired with an existing lab spreadsheet (<code>.csv</code>/<code>.tsv</code>/<code>.xlsx</code>).
           </p>
-          <form id="bootstrap-form" class="stack">
+          <form id="bootstrap-form" class="stack mt-8">
             <label>Project Name
               <input name="name" type="text" required placeholder="e.g. Tree of Sex — Coleoptera Karyotypes" />
             </label>
@@ -64,6 +64,13 @@
             <label>Or Upload Ontology File (<code>.obo</code>, <code>.owl</code>, <code>.tsv</code>)
               <input name="ontology_file" type="file" accept=".obo,.owl,.rdf,.xml,.tsv,.csv" />
             </label>
+
+            <div class="row-between">
+              <span class="muted">Optional: pick specific ontology branches to compile into LinkML slots</span>
+              <button type="button" id="preview-ontology-btn" class="btn btn-secondary">Preview Ontology Branches</button>
+            </div>
+            <div id="branch-picker-box" class="branch-picker hidden"></div>
+
             <label>Optional: Existing Database Spreadsheet (<code>.csv</code>, <code>.tsv</code>, <code>.xlsx</code>)
               <input name="spreadsheet_file" type="file" accept=".csv,.tsv,.xlsx" />
             </label>
@@ -82,7 +89,7 @@
 
         <div class="card">
           <h2>Active Project Snapshot &amp; Hygiene Audit</h2>
-          <div id="studio-overview" class="muted">Select or bootstrap a project to view its compiled LinkML schema, Rulebook v1.0, and Ontology Hygiene Audit.</div>
+          <div id="studio-overview" class="muted">Select or bootstrap a project to view its compiled LinkML schema, Rulebook, and Ontology Hygiene Audit.</div>
         </div>
       </div>
 
@@ -92,9 +99,17 @@
           <pre id="studio-linkml" class="code-box">No active project.</pre>
         </div>
         <div class="card">
-          <h3>Seeded Rulebook v1.0 &amp; Ontology Change Proposals</h3>
-          <pre id="studio-rulebook" class="code-box small-box">No active project.</pre>
-          <form id="proposal-form" class="stack mt-12">
+          <div class="row-between">
+            <h3>Editable Extraction Rulebook</h3>
+            <span id="rulebook-version-pill" class="pill pill-accent">v1.0.0</span>
+          </div>
+          <textarea id="studio-rulebook-editor" class="code-box small-box rulebook-editor" placeholder="No active project."></textarea>
+          <div class="row-between mt-8">
+            <span class="muted">Edits save as a new immutable version in the audit ledger.</span>
+            <button type="button" id="save-rulebook-btn" class="btn btn-primary">Save New Rulebook Version</button>
+          </div>
+
+          <form id="proposal-form" class="stack mt-16">
             <h4>Flag Ontology Gap / Synonym / Polysemy</h4>
             <div class="grid-2-tight">
               <select name="proposal_type">
@@ -118,17 +133,18 @@
     <section id="tab-corpus" class="workspace">
       <div class="grid-2">
         <div class="card">
-          <h2>Drop / Upload PDFs (SHA-256 Deduplicated)</h2>
+          <h2>Drop / Upload PDFs (Batch &amp; SHA-256 Deduplicated)</h2>
           <form id="pdf-upload-form" class="stack">
             <div id="dropzone" class="dropzone">
-              <p>Drop a PDF here or choose a file</p>
-              <input id="pdf-file-input" name="file" type="file" accept=".pdf" required />
+              <p><strong>Drag &amp; drop one or many PDFs here</strong> or choose files</p>
+              <input id="pdf-file-input" name="files" type="file" accept=".pdf" multiple />
+              <div id="dropzone-summary" class="muted mt-8">No files staged yet.</div>
             </div>
             <div class="grid-2-tight">
-              <input name="expected_doi" type="text" placeholder="Optional expected DOI (for mismatch check)" />
-              <input name="expected_title" type="text" placeholder="Optional expected title (for mismatch check)" />
+              <input name="expected_doi" type="text" placeholder="Optional expected DOI (single-PDF mismatch check)" />
+              <input name="expected_title" type="text" placeholder="Optional expected title (single-PDF mismatch check)" />
             </div>
-            <button type="submit" class="btn btn-primary">Ingest &amp; Parse PDF</button>
+            <button type="submit" class="btn btn-primary">Ingest &amp; Parse PDF(s)</button>
           </form>
         </div>
 
@@ -145,6 +161,25 @@
             </form>
             <div id="search-results" class="results-list"></div>
           </div>
+        </div>
+      </div>
+
+      <!-- BACKGROUND BATCH JOB QUEUE -->
+      <div class="card mt-16">
+        <div class="row-between wrap">
+          <div>
+            <h2>Background Batch Pipeline (Persistent Queue)</h2>
+            <p class="muted">Runs unattended with Pause/Resume/Cancel and auto-pauses cleanly on API budget or CLI subscription quota limits.</p>
+          </div>
+          <div class="row wrap">
+            <button id="btn-batch-extract" class="btn btn-primary">Batch Extract All (Configured)</button>
+            <button id="btn-batch-demo" class="btn btn-secondary">Batch Extract All (Demo)</button>
+            <button id="btn-batch-ocr" class="btn btn-secondary">Batch Apple Vision OCR</button>
+            <button id="btn-batch-taxonomy" class="btn btn-secondary">Resolve Taxonomy (GBIF + NCBI)</button>
+          </div>
+        </div>
+        <div id="jobs-list" class="stack mt-12">
+          <p class="muted">No background jobs run yet for this project.</p>
         </div>
       </div>
 
@@ -199,6 +234,7 @@
             <a id="open-raw-pdf" class="btn btn-ghost hidden" target="_blank" rel="noopener">Open Full PDF</a>
           </div>
           <div id="quote-banner" class="quote-banner hidden"></div>
+          <div id="crop-preview-wrap" class="crop-preview hidden"></div>
           <div id="pdf-render-wrap" class="pdf-render-wrap">
             <p class="muted">Select a record from the queue to inspect its highlighted source PDF page.</p>
           </div>
@@ -213,6 +249,10 @@
 
     <!-- 4. QUALITY & COMPLIANCE LAB -->
     <section id="tab-quality" class="workspace">
+      <div class="row-between wrap mb-12">
+        <h2>Quality, Epistemic &amp; GoaT Taxonomic Compliance</h2>
+        <button id="quality-resolve-tax-btn" class="btn btn-secondary">Resolve Missing Taxa (GBIF v2 + NCBI)</button>
+      </div>
       <div class="kpi-grid" id="compliance-kpis"></div>
       <div class="grid-2 mt-16">
         <div class="card">
@@ -251,6 +291,7 @@
             <thead>
               <tr>
                 <th>Printed Name (Verbatim)</th>
+                <th>Taxon / NCBI</th>
                 <th>Status</th>
                 <th>Epistemic Wall</th>
                 <th>Signal</th>
@@ -293,7 +334,7 @@
             <button type="submit" class="btn btn-secondary">Save to OS Keychain</button>
           </form>
 
-          <h2 class="mt-24">Dual-Extraction Role Routing &amp; Budget</h2>
+          <h2 class="mt-24">Dual-Extraction &amp; Vision Role Routing</h2>
           <form id="routing-form" class="stack mt-8">
             <div class="grid-2-tight">
               <label>Extractor A (Primary)
@@ -322,6 +363,15 @@
                 </select>
               </label>
             </div>
+            <label>Figure / Table Vision Model (Multimodal Crop Extraction)
+              <select name="figure_vision" id="route-fig-vis">
+                <option value="none">Disabled (Text Only)</option>
+                <option value="local_mlx">Local MLX-VLM / Ollama Vision</option>
+                <option value="api_anthropic">Anthropic Claude Vision (Keychain)</option>
+                <option value="api_openai">OpenAI GPT-4.1 Vision (Keychain)</option>
+                <option value="api_gemini">Google Gemini 2.5 Pro Vision (Keychain)</option>
+              </select>
+            </label>
             <div class="grid-2-tight">
               <label>Local / LAN Server URL (MLX / Ollama)
                 <input name="local_base_url" id="route-local-url" type="text" value="http://127.0.0.1:8080/v1" />

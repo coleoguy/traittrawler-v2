@@ -4,6 +4,9 @@ const state = {
   records: [],
   selectedRecordId: null,
   compute: null,
+  stagedPdfFiles: [],
+  jobEventSource: null,
+  lastJobStatuses: {},
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -19,7 +22,7 @@ function toast(msg, isError = false) {
   el.style.borderColor = isError ? "#ef4444" : "#38bdf8";
   el.classList.remove("hidden");
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 4200);
+  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 4500);
 }
 
 async function api(url, opts = {}) {
@@ -42,14 +45,21 @@ function statusPill(status) {
     ValidatedByHuman: "pill-ok",
     matched: "pill-ok",
     available: "pill-ok",
+    completed: "pill-ok",
     machine_draft: "pill-accent",
     PredictedByMachine: "pill-accent",
+    running: "pill-accent",
+    queued: "pill-accent",
+    synonym: "pill-accent",
     needs_review: "pill-warn",
     legacy_curated: "pill-warn",
     conflicting_lit: "pill-warn",
     Unverified: "pill-warn",
+    paused: "pill-warn",
     rejected: "pill-bad",
     mismatch: "pill-bad",
+    failed: "pill-bad",
+    cancelled: "pill-muted",
   };
   return `<span class="pill ${map[status] || "pill-muted"}">${esc(status)}</span>`;
 }
@@ -62,8 +72,14 @@ $("#workspace-tabs").addEventListener("click", (e) => {
   document.querySelectorAll(".workspace").forEach((w) => w.classList.remove("active"));
   btn.classList.add("active");
   $(`#tab-${btn.dataset.tab}`).classList.add("active");
+
+  if (btn.dataset.tab === "corpus") {
+    loadDocuments();
+    connectJobStream();
+  } else {
+    disconnectJobStream();
+  }
   if (btn.dataset.tab === "workbench") loadWorkbench();
-  if (btn.dataset.tab === "corpus") loadDocuments();
   if (btn.dataset.tab === "quality") loadCompliance();
   if (btn.dataset.tab === "explorer") loadExplorer();
   if (btn.dataset.tab === "compute") loadCompute();
@@ -84,13 +100,20 @@ async function loadCompute() {
     $("#compute-pill").className = "pill pill-accent";
 
     const snapSel = $("#builtin-snapshot-select");
+    const prevSnap = snapSel.value;
     snapSel.innerHTML =
       data.builtin_snapshots.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join("") ||
       `<option value="">(None bundled)</option>`;
+    if (prevSnap && data.builtin_snapshots.includes(prevSnap)) snapSel.value = prevSnap;
 
     $("#hardware-box").innerHTML = `
       <div><strong>CPU / SoC:</strong> ${esc(hw.cpu_brand)} (${esc(hw.arch)})</div>
       <div><strong>Unified Memory:</strong> ${esc(hw.memory_gb)} GB</div>
+      <div><strong>Apple Vision OCR (Scanned PDFs):</strong> ${
+        data.apple_vision_ocr
+          ? `<span class="pill pill-ok">Ready (macOS Vision Neural Engine)</span>`
+          : `<span class="pill pill-muted">Unavailable on this OS</span>`
+      }</div>
       <div><strong>Local Runtimes:</strong> MLX-LM ${hw.has_mlx_lm ? "✅" : "—"} | Ollama ${hw.has_ollama ? "✅" : "—"}</div>
       <div><strong>Local HTTP Endpoint:</strong> ${statusPill(data.local_server.status)} <span class="muted">${esc(data.local_server.detail)}</span></div>
     `;
@@ -111,6 +134,7 @@ async function loadCompute() {
 
     $("#route-ext-a").value = data.routing.extractor_a;
     $("#route-ext-b").value = data.routing.extractor_b;
+    $("#route-fig-vis").value = data.routing.figure_vision || "none";
     $("#route-local-url").value = data.routing.local_base_url;
     $("#route-local-model").value = data.routing.local_model_id;
     $("#route-budget").value = data.routing.budget_limit_usd ?? 25;
@@ -146,12 +170,13 @@ $("#routing-form").addEventListener("submit", async (e) => {
       body: JSON.stringify({
         extractor_a: fd.get("extractor_a"),
         extractor_b: fd.get("extractor_b"),
+        figure_vision: fd.get("figure_vision"),
         local_base_url: fd.get("local_base_url"),
         local_model_id: fd.get("local_model_id"),
         budget_limit_usd: parseFloat(fd.get("budget_limit_usd")) || 25,
       }),
     });
-    toast("Compute routing configuration saved.");
+    toast("Compute & Vision routing configuration saved.");
     loadCompute();
   } catch (err) {
     toast(err.message, true);
@@ -178,9 +203,15 @@ async function loadProjects(selectId = null) {
 
 $("#project-select").addEventListener("change", async (e) => {
   state.activeProjectId = e.target.value || null;
+  state.lastJobStatuses = {};
   await loadProjectOverview();
-  await loadDocuments();
-  await loadWorkbench();
+  if ($("#tab-corpus").classList.contains("active")) {
+    await loadDocuments();
+    connectJobStream();
+  }
+  if ($("#tab-workbench").classList.contains("active")) await loadWorkbench();
+  if ($("#tab-quality").classList.contains("active")) await loadCompliance();
+  if ($("#tab-explorer").classList.contains("active")) await loadExplorer();
 });
 
 async function loadProjectOverview() {
@@ -209,7 +240,11 @@ async function loadProjectOverview() {
     : `<p class="muted">No ontology pinned.</p>`;
 
   $("#studio-linkml").textContent = ov.schema?.linkml_yaml || "";
-  $("#studio-rulebook").textContent = ov.rulebook?.markdown_body || "";
+  $("#studio-rulebook-editor").value = ov.rulebook?.markdown_body || "";
+  $("#rulebook-version-pill").textContent = ov.rulebook
+    ? `v${ov.rulebook.version} (${ov.rulebook.version_count || 1} saved)`
+    : "—";
+
   $("#proposal-list").innerHTML = ov.proposals
     .map(
       (pr) =>
@@ -218,21 +253,99 @@ async function loadProjectOverview() {
     .join("");
 }
 
+// Ontology Branch Preview Picker
+$("#preview-ontology-btn").addEventListener("click", async () => {
+  const form = $("#bootstrap-form");
+  const fd = new FormData();
+  fd.set("builtin_snapshot", form.querySelector('[name="builtin_snapshot"]').value || "");
+  fd.set("ols4_url", form.querySelector('[name="ols4_url"]').value || "");
+  const ontFile = form.querySelector('[name="ontology_file"]').files?.[0];
+  if (ontFile) fd.set("ontology_file", ontFile);
+
+  try {
+    toast("Inspecting ontology branches & hygiene...");
+    const res = await api("/api/projects/preview-ontology", { method: "POST", body: fd });
+    const box = $("#branch-picker-box");
+    box.innerHTML = `
+      <div class="row-between" style="margin-bottom:6px">
+        <strong>${esc(res.title)} (${res.class_count} classes, ${res.branches.length} top branches)</strong>
+        <div class="row">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="toggleBranchChecks('all')">All</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="toggleBranchChecks('defaults')">Defaults</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="toggleBranchChecks('none')">Clear</button>
+        </div>
+      </div>
+      ${res.branches
+        .map(
+          (b) => `
+        <label class="branch-item">
+          <input type="checkbox" class="branch-cb" value="${esc(b.curie)}" data-default="${b.default_selected ? "1" : "0"}" ${b.default_selected ? "checked" : ""} />
+          <div>
+            <strong>${esc(b.label)}</strong> <code>${esc(b.curie)}</code> <span class="pill">${b.descendant_count} terms</span>
+            ${b.definition ? `<div class="muted">${esc(b.definition.slice(0, 160))}</div>` : ""}
+          </div>
+        </label>`
+        )
+        .join("")}
+    `;
+    box.classList.remove("hidden");
+    toast(`Loaded ${res.branches.length} selectable ontology branches.`);
+  } catch (err) {
+    toast(`Preview failed: ${err.message}`, true);
+  }
+});
+
+window.toggleBranchChecks = function (mode) {
+  document.querySelectorAll(".branch-cb").forEach((cb) => {
+    if (mode === "all") cb.checked = true;
+    else if (mode === "none") cb.checked = false;
+    else cb.checked = cb.dataset.default === "1";
+  });
+};
+
 $("#bootstrap-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const cbs = Array.from(document.querySelectorAll(".branch-cb"));
+  if (cbs.length) {
+    const selected = cbs.filter((cb) => cb.checked).map((cb) => cb.value);
+    if (selected.length) {
+      fd.set("selected_roots_json", JSON.stringify(selected));
+    }
+  }
   try {
     toast("Compiling ontology & bootstrapping project...");
     const res = await api("/api/projects/bootstrap", { method: "POST", body: fd });
     toast(
-      `Project "${res.name}" created (${res.class_count} ontology classes, ${res.compiled_slot_count} LinkML slots${
+      `Project "${res.name}" created (${res.class_count} classes, ${res.compiled_slot_count} LinkML slots${
         res.legacy_import ? `, ${res.legacy_import.rows_imported} legacy rows imported` : ""
       }).`
     );
     e.target.reset();
+    $("#branch-picker-box").classList.add("hidden");
+    $("#branch-picker-box").innerHTML = "";
     await loadProjects(res.project_id);
   } catch (err) {
     toast(`Bootstrap failed: ${err.message}`, true);
+  }
+});
+
+$("#save-rulebook-btn").addEventListener("click", async () => {
+  if (!state.activeProjectId) return toast("Select a project first.", true);
+  const body = $("#studio-rulebook-editor").value;
+  try {
+    const res = await api(`/api/projects/${state.activeProjectId}/rulebook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        markdown_body: body,
+        actor: orcidInput.value.trim() || "curator",
+      }),
+    });
+    toast(`Saved Rulebook v${res.version} to immutable audit log.`);
+    await loadProjectOverview();
+  } catch (err) {
+    toast(`Rulebook save failed: ${err.message}`, true);
   }
 });
 
@@ -260,13 +373,87 @@ $("#proposal-form").addEventListener("submit", async (e) => {
   }
 });
 
-// ---------------- Corpus & Pipeline ----------------
+// ---------------- Corpus, Multi-PDF Dropzone & Background Jobs ----------------
+const dropzone = $("#dropzone");
+const pdfFileInput = $("#pdf-file-input");
+
+function updateDropzoneSummary() {
+  const files = state.stagedPdfFiles;
+  if (!files.length) {
+    $("#dropzone-summary").textContent = "No files staged yet.";
+    return;
+  }
+  const names = files.slice(0, 4).map((f) => f.name).join(", ");
+  const extra = files.length > 4 ? ` (+${files.length - 4} more)` : "";
+  $("#dropzone-summary").textContent = `${files.length} PDF(s) staged: ${names}${extra}`;
+}
+
+pdfFileInput.addEventListener("change", () => {
+  state.stagedPdfFiles = Array.from(pdfFileInput.files || []);
+  updateDropzoneSummary();
+});
+
+dropzone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  dropzone.classList.add("dragover");
+});
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("dragover");
+  const dropped = Array.from(e.dataTransfer?.files || []).filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+  if (!dropped.length) return toast("Please drop one or more .pdf files.", true);
+  state.stagedPdfFiles = dropped;
+  updateDropzoneSummary();
+});
+
+$("#pdf-upload-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!state.activeProjectId) return toast("Select or bootstrap a project first.", true);
+  const files = state.stagedPdfFiles.length ? state.stagedPdfFiles : Array.from(pdfFileInput.files || []);
+  if (!files.length) return toast("Choose or drop at least one PDF file first.", true);
+
+  const expDoi = e.target.querySelector('[name="expected_doi"]').value.trim();
+  const expTitle = e.target.querySelector('[name="expected_title"]').value.trim();
+
+  try {
+    if (files.length === 1 && (expDoi || expTitle)) {
+      const fd = new FormData();
+      fd.set("file", files[0]);
+      fd.set("expected_doi", expDoi);
+      fd.set("expected_title", expTitle);
+      const res = await api(`/api/projects/${state.activeProjectId}/documents/upload`, {
+        method: "POST",
+        body: fd,
+      });
+      toast(`Ingested ${res.original_filename} (${res.page_count} pp, mismatch=${res.mismatch_status}).`);
+    } else {
+      const fd = new FormData();
+      files.forEach((f) => fd.append("files", f));
+      const res = await api(`/api/projects/${state.activeProjectId}/documents/upload-batch`, {
+        method: "POST",
+        body: fd,
+      });
+      const ocrNeeded = (res.documents || []).filter((d) => d.ocr_required).length;
+      toast(
+        `Ingested ${res.ingested_count} PDF(s)${ocrNeeded ? ` (${ocrNeeded} flagged for Apple Vision OCR)` : ""}.`
+      );
+    }
+    e.target.reset();
+    state.stagedPdfFiles = [];
+    updateDropzoneSummary();
+    await loadDocuments();
+  } catch (err) {
+    toast(`Upload failed: ${err.message}`, true);
+  }
+});
+
 async function loadDocuments() {
   if (!state.activeProjectId) return;
   const docs = await api(`/api/projects/${state.activeProjectId}/documents`);
   const tb = $("#docs-tbody");
   if (!docs.length) {
-    tb.innerHTML = `<tr><td colspan="7" class="muted">No PDFs ingested yet. Drop a PDF above or fetch from OpenAlex/Deep Research.</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="7" class="muted">No PDFs ingested yet. Drop PDFs above or fetch from OpenAlex/Deep Research.</td></tr>`;
     return;
   }
   tb.innerHTML = docs
@@ -280,13 +467,32 @@ async function loadDocuments() {
       <td>${d.ocr_required ? statusPill("needs_review") : statusPill("matched")}</td>
       <td>${d.claim_count}</td>
       <td class="row wrap">
-        <button class="btn btn-primary" onclick="runExtract('${d.sha256}', false)">Extract</button>
-        <button class="btn btn-secondary" onclick="runExtract('${d.sha256}', true)">Demo Extract</button>
+        ${
+          d.ocr_required
+            ? `<button class="btn btn-warn btn-sm" onclick="runSingleOcr('${d.sha256}')">Run Vision OCR</button>`
+            : ""
+        }
+        <button class="btn btn-primary btn-sm" onclick="runExtract('${d.sha256}', false)">Extract</button>
+        <button class="btn btn-secondary btn-sm" onclick="runExtract('${d.sha256}', true)">Demo Extract</button>
       </td>
     </tr>`
     )
     .join("");
 }
+
+window.runSingleOcr = async function (sha256) {
+  if (!state.activeProjectId) return;
+  try {
+    toast(`Running Apple Vision OCR on ${sha256.slice(0, 10)}...`);
+    const res = await api(`/api/projects/${state.activeProjectId}/documents/${sha256}/ocr`, {
+      method: "POST",
+    });
+    toast(`OCR recovered ${res.total_chars} characters across ${res.pages_ocr_processed} page(s)!`);
+    await loadDocuments();
+  } catch (err) {
+    toast(`OCR failed: ${err.message}`, true);
+  }
+};
 
 window.runExtract = async function (sha256, useDemo) {
   if (!state.activeProjectId) return;
@@ -295,7 +501,11 @@ window.runExtract = async function (sha256, useDemo) {
     const res = await api(`/api/projects/${state.activeProjectId}/documents/${sha256}/extract`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ use_demo_extractor: useDemo, enable_dual_extraction: !useDemo }),
+      body: JSON.stringify({
+        use_demo_extractor: useDemo,
+        enable_dual_extraction: !useDemo,
+        enable_figure_vision: !useDemo,
+      }),
     });
     toast(`Committed ${res.records_committed} record(s) ($${res.total_cost_usd.toFixed(4)}). Open Verification Workbench to review!`);
     await loadDocuments();
@@ -305,22 +515,115 @@ window.runExtract = async function (sha256, useDemo) {
   }
 };
 
-$("#pdf-upload-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  if (!state.activeProjectId) return toast("Select or bootstrap a project first.", true);
-  const fd = new FormData(e.target);
-  try {
-    const res = await api(`/api/projects/${state.activeProjectId}/documents/upload`, {
-      method: "POST",
-      body: fd,
-    });
-    toast(`Ingested ${res.original_filename} (${res.page_count} pp, mismatch=${res.mismatch_status}).`);
-    e.target.reset();
-    loadDocuments();
-  } catch (err) {
-    toast(`Upload failed: ${err.message}`, true);
+// Background Batch Jobs & SSE Stream
+function disconnectJobStream() {
+  if (state.jobEventSource) {
+    state.jobEventSource.close();
+    state.jobEventSource = null;
   }
-});
+}
+
+async function connectJobStream() {
+  disconnectJobStream();
+  if (!state.activeProjectId) return;
+  try {
+    const initial = await api(`/api/projects/${state.activeProjectId}/jobs`);
+    renderJobs(initial);
+  } catch {}
+
+  const es = new EventSource(`/api/projects/${state.activeProjectId}/jobs/stream`);
+  state.jobEventSource = es;
+  es.onmessage = (ev) => {
+    try {
+      const list = JSON.parse(ev.data);
+      renderJobs(list);
+    } catch {}
+  };
+}
+
+function renderJobs(jobs) {
+  const container = $("#jobs-list");
+  if (!jobs || !jobs.length) {
+    container.innerHTML = `<p class="muted">No background jobs run yet for this project.</p>`;
+    return;
+  }
+
+  let newlyCompleted = false;
+  jobs.forEach((j) => {
+    const prev = state.lastJobStatuses[j.id];
+    if (prev && prev !== "completed" && j.status === "completed") {
+      newlyCompleted = true;
+    }
+    state.lastJobStatuses[j.id] = j.status;
+  });
+  if (newlyCompleted) {
+    loadDocuments();
+    loadProjects(state.activeProjectId);
+  }
+
+  container.innerHTML = jobs
+    .map((j) => {
+      const pct = j.total_items > 0 ? Math.min(100, Math.round((j.completed_items / j.total_items) * 100)) : 100;
+      const canPause = j.status === "running" || j.status === "queued";
+      const canResume = j.status === "paused";
+      const canCancel = j.status === "running" || j.status === "queued" || j.status === "paused";
+      return `
+      <div class="job-card">
+        <div class="row-between wrap">
+          <div class="row wrap">
+            <strong><code>${esc(j.job_type)}</code></strong>
+            ${statusPill(j.status)}
+            <span class="muted">${j.completed_items}/${j.total_items} items | ${j.records_committed} committed | $${Number(j.estimated_cost_usd || 0).toFixed(4)}</span>
+          </div>
+          <div class="row">
+            ${canPause ? `<button class="btn btn-warn btn-sm" onclick="controlJob('${j.id}', 'pause')">Pause</button>` : ""}
+            ${canResume ? `<button class="btn btn-ok btn-sm" onclick="controlJob('${j.id}', 'resume')">Resume</button>` : ""}
+            ${canCancel ? `<button class="btn btn-bad btn-sm" onclick="controlJob('${j.id}', 'cancel')">Cancel</button>` : ""}
+          </div>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill ${esc(j.status)}" style="width:${pct}%"></div>
+        </div>
+        ${j.current_item ? `<div class="muted">Current: <code>${esc(j.current_item)}</code></div>` : ""}
+        ${j.last_error ? `<div style="color:#f87171;font-size:12px;margin-top:4px">${esc(j.last_error)}</div>` : ""}
+        ${j.log_lines?.length ? `<div class="job-log">${esc(j.log_lines.slice(-8).join("\n"))}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+}
+
+async function enqueueJob(jobType, options = {}) {
+  if (!state.activeProjectId) return toast("Select a project first.", true);
+  try {
+    const job = await api(`/api/projects/${state.activeProjectId}/jobs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_type: jobType, options }),
+    });
+    toast(`Started ${jobType} job (${job.total_items} item(s)).`);
+    connectJobStream();
+  } catch (err) {
+    toast(`Could not enqueue job: ${err.message}`, true);
+  }
+}
+
+window.controlJob = async function (jobId, action) {
+  try {
+    await api(`/api/jobs/${jobId}/${action}`, { method: "POST" });
+    toast(`Job ${action} requested.`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+};
+
+$("#btn-batch-extract").addEventListener("click", () =>
+  enqueueJob("batch_extract", { use_demo_extractor: false, enable_dual_extraction: true, enable_figure_vision: true })
+);
+$("#btn-batch-demo").addEventListener("click", () =>
+  enqueueJob("batch_extract", { use_demo_extractor: true, enable_dual_extraction: false, enable_figure_vision: false })
+);
+$("#btn-batch-ocr").addEventListener("click", () => enqueueJob("batch_ocr", {}));
+$("#btn-batch-taxonomy").addEventListener("click", () => enqueueJob("resolve_taxonomy", { offline: false, limit: 250 }));
 
 $("#refresh-docs-btn").addEventListener("click", loadDocuments);
 
@@ -359,7 +662,7 @@ function renderSearchCandidates(cands) {
   $("#search-results").innerHTML = cands.length
     ? cands
         .map(
-          (c, i) => `
+          (c) => `
       <div class="result-row row-between">
         <div><strong>${esc(c.title)}</strong><div class="muted">${esc(c.doi || "no DOI")} ${c.year ? `(${c.year})` : ""}</div></div>
         ${
@@ -408,6 +711,7 @@ async function loadWorkbench() {
     $("#wb-detail").innerHTML = `<p class="muted">No record selected.</p>`;
     $("#pdf-render-wrap").innerHTML = `<p class="muted">No PDF to display.</p>`;
     $("#quote-banner").classList.add("hidden");
+    $("#crop-preview-wrap").classList.add("hidden");
     return;
   }
 
@@ -430,19 +734,84 @@ async function loadWorkbench() {
 
 $("#queue-filter").addEventListener("change", loadWorkbench);
 
+function formatTvShort(tv) {
+  if (!tv) return "—";
+  if (tv.state !== "reported") return `[${tv.state}]`;
+  const val = tv.numeric_value ?? tv.value ?? "";
+  return tv.ontology_curie ? `${val} (${tv.ontology_curie})` : String(val);
+}
+
+function buildRawClaimsDiffHtml(rec) {
+  const raws = rec.raw_claims || [];
+  if (!raws.length) return "";
+
+  const allSlots = new Set();
+  raws.forEach((rc) => Object.keys(rc.trait_payload || {}).forEach((k) => allSlots.add(k)));
+
+  const headerCols = raws
+    .map(
+      (rc, idx) =>
+        `<th>
+          <div><strong>${esc(rc.extractor_role)}</strong></div>
+          <div class="muted" style="font-size:10px">${esc(rc.model_id)}</div>
+          <button type="button" class="btn btn-ghost btn-sm mt-8" onclick="applyRawClaimToEditor(${idx})">Load</button>
+        </th>`
+    )
+    .join("");
+
+  const rowsHtml = Array.from(allSlots)
+    .map((slot) => {
+      const vals = raws.map((rc) => formatTvShort(rc.trait_payload?.[slot]));
+      const distinct = new Set(vals.filter((v) => v !== "—"));
+      const conflict = distinct.size > 1;
+      return `<tr class="${conflict ? "diff-conflict" : ""}">
+        <td><code>${esc(slot)}</code>${conflict ? ' <span class="pill pill-warn">diff</span>' : ""}</td>
+        ${vals.map((v) => `<td>${esc(v)}</td>`).join("")}
+      </tr>`;
+    })
+    .join("");
+
+  return `
+    <div class="mt-12 diff-card">
+      <div class="row-between">
+        <h4>Independent Extractor Diff (${raws.length} pass${raws.length > 1 ? "es" : ""})</h4>
+        <span class="muted">Click Load to copy into editor</span>
+      </div>
+      <table class="diff-table">
+        <thead><tr><th>Trait Slot</th>${headerCols}</tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>`;
+}
+
+window.applyRawClaimToEditor = function (rawIdx) {
+  const rec = state.records.find((r) => r.id === state.selectedRecordId);
+  const rc = rec?.raw_claims?.[rawIdx];
+  if (!rc) return;
+  document.querySelectorAll(".slot-editor").forEach((el) => {
+    const slot = el.dataset.slot;
+    const tv = rc.trait_payload?.[slot];
+    if (!tv) return;
+    el.querySelector(".slot-state").value = tv.state || "reported";
+    el.querySelector(".slot-val").value = tv.numeric_value ?? tv.value ?? "";
+    el.querySelector(".slot-curie").value = tv.ontology_curie ?? "";
+  });
+  toast(`Loaded ${rc.extractor_role} (${rc.model_id}) values into editor — click Save Edit (E) to commit.`);
+};
+
 window.selectRecord = function (recId) {
   state.selectedRecordId = recId;
   document.querySelectorAll(".queue-item").forEach((el) => el.classList.remove("selected"));
   const rec = state.records.find((r) => r.id === recId);
   if (!rec) return;
 
-  // Highlight selected in queue
   const idx = state.records.findIndex((r) => r.id === recId);
   const items = document.querySelectorAll(".queue-item");
   if (items[idx]) items[idx].classList.add("selected");
 
-  // Center pane: highlighted PDF page
+  // Center pane: highlighted PDF page + optional figure/table crop
   const anchor = rec.evidence_anchors?.[0];
+  const cropWrap = $("#crop-preview-wrap");
   if (anchor) {
     $("#pdf-pane-title").textContent = `Source PDF — Page ${anchor.page_number} (${anchor.grounding_mode})`;
     const rawLink = $("#open-raw-pdf");
@@ -451,6 +820,19 @@ window.selectRecord = function (recId) {
     $("#quote-banner").innerHTML = `<strong>Verbatim Quote:</strong> &ldquo;${esc(anchor.verbatim_quote)}&rdquo;`;
     $("#quote-banner").classList.remove("hidden");
 
+    if (anchor.crop_blob_path) {
+      cropWrap.innerHTML = `
+        <div class="row-between">
+          <strong>Vision Figure / Table Crop</strong>
+          <a class="btn btn-ghost btn-sm" href="/api/blobs/${encodeURI(anchor.crop_blob_path)}" target="_blank">Open Crop</a>
+        </div>
+        <img src="/api/blobs/${encodeURI(anchor.crop_blob_path)}" alt="Figure or table crop" />`;
+      cropWrap.classList.remove("hidden");
+    } else {
+      cropWrap.classList.add("hidden");
+      cropWrap.innerHTML = "";
+    }
+
     const bboxParam = anchor.bbox_json ? `?bboxes=${encodeURIComponent(JSON.stringify(anchor.bbox_json))}` : "";
     const imgUrl = `/api/documents/${anchor.document_sha256}/page/${anchor.page_number}/render${bboxParam}`;
     $("#pdf-render-wrap").innerHTML = `<img src="${imgUrl}" alt="Highlighted PDF page ${anchor.page_number}" />`;
@@ -458,6 +840,8 @@ window.selectRecord = function (recId) {
     $("#pdf-pane-title").textContent = "No Source PDF Attached (Legacy Row)";
     $("#open-raw-pdf").classList.add("hidden");
     $("#quote-banner").classList.add("hidden");
+    cropWrap.classList.add("hidden");
+    cropWrap.innerHTML = "";
     $("#pdf-render-wrap").innerHTML = `<p class="muted">This record was imported from a legacy spreadsheet without an attached PDF yet. Upload its PDF in Corpus &amp; Pipeline to ground it.</p>`;
   }
 
@@ -489,14 +873,18 @@ window.selectRecord = function (recId) {
     )
     .join("");
 
+  const diffHtml = buildRawClaimsDiffHtml(rec);
+
   $("#wb-detail").innerHTML = `
     <div class="info-box">
       <div><strong>Printed Name:</strong> <em>${esc(rec.printed_name)}</em></div>
-      <div><strong>Canonical / NCBI:</strong> ${esc(rec.canonical_species || "—")} | TaxID: ${esc(rec.ncbi_taxid ?? "—")}</div>
+      <div><strong>Canonical / NCBI / GBIF:</strong> ${esc(rec.canonical_species || "—")} | NCBI: <code>${esc(rec.ncbi_taxid ?? "—")}</code> | GBIF: <code>${esc(rec.gbif_usage_key ?? "—")}</code> ${statusPill(rec.taxon_resolution_status || "unresolved")}</div>
       <div class="row wrap mt-8">${statusPill(rec.curation_status)} ${statusPill(rec.dwc_verification_status)} <span class="pill">${esc(rec.signal_type)}</span></div>
       <div class="muted mt-8">DOI: ${esc(rec.primary_doi || "—")} | Curator: ${esc(rec.pav_curated_by || "AI")}</div>
       ${rec.notes ? `<div class="muted mt-8"><strong>Notes:</strong> ${esc(rec.notes)}</div>` : ""}
     </div>
+
+    ${diffHtml}
 
     <div class="mt-12"><h4>5-State Trait Values</h4>${traitEditors}</div>
     ${hooksHtml ? `<div class="mt-12"><h4>Deterministic Hooks</h4><div class="results-list mt-8">${hooksHtml}</div></div>` : ""}
@@ -557,7 +945,6 @@ window.submitReview = async function (action) {
   }
 };
 
-// Keyboard shortcuts inside Verification Workbench
 document.addEventListener("keydown", (e) => {
   if (!$("#tab-workbench").classList.contains("active")) return;
   if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
@@ -577,6 +964,7 @@ async function loadCompliance() {
 
   const humanVerified = comp.by_verification_status?.ValidatedByHuman || 0;
   const needsRev = comp.by_curation_status?.needs_review || 0;
+  const ncbiPct = Math.round((comp.ncbi_taxid_rate ?? 0) * 100);
 
   $("#compliance-kpis").innerHTML = `
     <div class="kpi"><div class="val">${comp.total_records}</div><div class="lbl">Total Records</div></div>
@@ -584,6 +972,7 @@ async function loadCompliance() {
     <div class="kpi"><div class="val">${needsRev}</div><div class="lbl">Needs Review Queue</div></div>
     <div class="kpi"><div class="val">${Math.round(comp.quote_grounding_rate * 100)}%</div><div class="lbl">Quote Grounding</div></div>
     <div class="kpi"><div class="val">${Math.round(comp.citation_compliance_rate * 100)}%</div><div class="lbl">Citation Compliance</div></div>
+    <div class="kpi"><div class="val">${ncbiPct}%</div><div class="lbl">NCBI TaxID (GoaT)</div></div>
   `;
 
   const hookEntries = Object.entries(comp.hook_summary || {});
@@ -604,6 +993,22 @@ async function loadCompliance() {
     .join("");
 }
 
+$("#quality-resolve-tax-btn").addEventListener("click", async () => {
+  if (!state.activeProjectId) return toast("Select a project first.", true);
+  try {
+    toast("Resolving missing taxa against GBIF v2 + NCBI Taxonomy...");
+    const res = await api(`/api/projects/${state.activeProjectId}/resolve-taxonomy`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ offline: false, limit: 100 }),
+    });
+    toast(`Resolved ${res.resolved}/${res.processed} taxa (${res.ncbi_assigned} NCBI TaxIDs assigned).`);
+    await loadCompliance();
+  } catch (err) {
+    toast(`Taxonomy resolution failed: ${err.message}`, true);
+  }
+});
+
 // ---------------- Explorer & Exports ----------------
 async function loadExplorer() {
   if (!state.activeProjectId) return;
@@ -621,8 +1026,14 @@ async function loadExplorer() {
             .filter(([, tv]) => tv.state === "reported")
             .map(([k, tv]) => `<code>${esc(k)}</code>=${esc(tv.numeric_value ?? tv.value ?? tv.ontology_curie ?? "")}`)
             .join(", ");
+          const taxStr = r.ncbi_taxid
+            ? `<code>NCBI:${esc(r.ncbi_taxid)}</code>`
+            : r.canonical_species
+              ? esc(r.canonical_species)
+              : '<span class="muted">—</span>';
           return `<tr>
             <td><em>${esc(r.printed_name)}</em></td>
+            <td>${taxStr}</td>
             <td>${statusPill(r.curation_status)}</td>
             <td>${statusPill(r.dwc_verification_status)}</td>
             <td><span class="pill">${esc(r.signal_type)}</span></td>
@@ -632,7 +1043,7 @@ async function loadExplorer() {
           </tr>`;
         })
         .join("")
-    : `<tr><td colspan="7" class="muted">No matching records.</td></tr>`;
+    : `<tr><td colspan="8" class="muted">No matching records.</td></tr>`;
 }
 
 $("#explorer-refresh").addEventListener("click", loadExplorer);

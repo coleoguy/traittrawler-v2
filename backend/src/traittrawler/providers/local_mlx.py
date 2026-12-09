@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import platform
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -106,13 +108,23 @@ class LocalOpenAIProvider(ModelProvider):
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         t0 = time.perf_counter()
+        if request.image_paths:
+            user_content: Any = [{"type": "text", "text": request.user_prompt}]
+            for img_p in request.image_paths:
+                b64 = base64.b64encode(Path(img_p).read_bytes()).decode("ascii")
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+                )
+        else:
+            user_content = request.user_prompt
+
         payload: dict[str, Any] = {
             "model": self.model_id,
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "messages": [
                 {"role": "system", "content": request.system_prompt},
-                {"role": "user", "content": request.user_prompt},
+                {"role": "user", "content": user_content},
             ],
         }
         if request.json_schema is not None:

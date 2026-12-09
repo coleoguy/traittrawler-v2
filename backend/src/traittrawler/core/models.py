@@ -219,6 +219,59 @@ class CanonicalRecord(Base):
     reviews: Mapped[list[CurationReview]] = relationship(
         back_populates="record", cascade="all, delete-orphan"
     )
+    raw_claims: Mapped[list[RawClaim]] = relationship(
+        back_populates="record", cascade="all, delete-orphan"
+    )
+
+
+class RawClaim(Base):
+    """Preserves independent Extractor A and Extractor B raw captures for side-by-side human diffing."""
+
+    __tablename__ = "raw_claims"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    record_id: Mapped[str] = mapped_column(
+        ForeignKey("canonical_records.id"), nullable=False, index=True
+    )
+    extractor_role: Mapped[str] = mapped_column(String(40), nullable=False)  # extractor_a, extractor_b, figure_vision
+    model_id: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    printed_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    page_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    verbatim_quote: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    trait_payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    raw_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    record: Mapped[CanonicalRecord] = relationship(back_populates="raw_claims")
+
+
+class PipelineJob(Base):
+    """Persistent SQLite-backed background job queue supporting Pause, Resume, Retry, and SSE progress."""
+
+    __tablename__ = "pipeline_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False, index=True)
+    job_type: Mapped[str] = mapped_column(
+        String(40), nullable=False
+    )  # batch_extract, batch_ocr, resolve_taxonomy
+    status: Mapped[str] = mapped_column(
+        String(32), default="queued", nullable=False
+    )  # queued, running, paused, completed, failed, cancelled
+    document_shas: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    options_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_committed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    current_item: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    log_lines: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
 
 
 class EvidenceAnchor(Base):

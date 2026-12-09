@@ -11,11 +11,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from traittrawler.bootstrap.ontology_loader import OntologyGraph
+from traittrawler.core.blobs import BlobStore
 from traittrawler.core.models import Document, DocumentPage, ExtractionRun, RulebookVersion, SchemaVersion
 from traittrawler.core.types import (
     CandidateClaimInput,
     EvidenceAnchorInput,
     FieldState,
+    GroundingMode,
     HookResult,
     HookSeverity,
     SignalType,
@@ -25,6 +27,7 @@ from traittrawler.core.types import (
 from traittrawler.core.writer import CommitOutcome, SingleWriter
 from traittrawler.grounding.quote_anchor import verify_quote_against_page
 from traittrawler.grounding.taxonomy import TaxonomyResolver
+from traittrawler.ingest.pdf_parser import render_region_crop
 from traittrawler.providers.base import ModelRequest, PipelineRole
 from traittrawler.providers.router import UniversalModelRouter
 from traittrawler.validation.hooks import HookRunner, ValidationContext
@@ -51,6 +54,7 @@ class ExtractedCandidate:
     primary_citation: str | None = None
     raw_confidence: float = 0.75
     extractor_role: str = "extractor_a"
+    model_id: str = ""
     notes: str | None = None
 
 
@@ -61,6 +65,7 @@ class AdjudicatedClaim:
     extractor_a_present: bool
     extractor_b_present: bool
     disagreement_notes: list[str] = field(default_factory=list)
+    raw_claims: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_page_windows(
@@ -170,7 +175,13 @@ def build_extraction_prompt(
     )
 
 
-def _parse_extracted_records(raw_obj: Any, *, role: str, default_doi: str | None) -> list[ExtractedCandidate]:
+def _parse_extracted_records(
+    raw_obj: Any,
+    *,
+    role: str,
+    model_id: str = "",
+    default_doi: str | None,
+) -> list[ExtractedCandidate]:
     records_list = raw_obj.get("records", []) if isinstance(raw_obj, dict) else (raw_obj if isinstance(raw_obj, list) else [])
     out: list[ExtractedCandidate] = []
     for item in records_list:
@@ -210,6 +221,7 @@ def _parse_extracted_records(raw_obj: Any, *, role: str, default_doi: str | None
                 primary_citation=item.get("primary_citation"),
                 raw_confidence=float(item.get("raw_confidence") or 0.75),
                 extractor_role=role,
+                model_id=model_id,
                 notes=item.get("notes"),
             )
         )
@@ -267,6 +279,17 @@ def adjudicate_dual_extractions(
     adjudicated: list[AdjudicatedClaim] = []
     seen_keys: set[tuple[str, int]] = set()
 
+    def _cand_to_raw(c: ExtractedCandidate) -> dict[str, Any]:
+        return {
+            "extractor_role": c.extractor_role,
+            "model_id": c.model_id,
+            "printed_name": c.printed_name,
+            "page_number": c.page_number,
+            "verbatim_quote": c.verbatim_quote,
+            "trait_payload": {k: v.model_dump(mode="json") for k, v in c.trait_payload.items()},
+            "raw_confidence": c.raw_confidence,
+        }
+
     def _build_claim(
         primary: ExtractedCandidate,
         *,
@@ -274,6 +297,7 @@ def adjudicate_dual_extractions(
         has_a: bool,
         has_b: bool,
         diffs: list[str],
+        raw_list: list[dict[str, Any]],
     ) -> AdjudicatedClaim:
         pg = pages_by_num.get(primary.page_number)
         if pg is not None:
@@ -323,6 +347,7 @@ def adjudicate_dual_extractions(
             extractor_a_present=has_a,
             extractor_b_present=has_b,
             disagreement_notes=diffs,
+            raw_claims=raw_list,
         )
 
     for ca in candidates_a:
@@ -331,7 +356,16 @@ def adjudicate_dual_extractions(
         cb = b_map.get(key)
         if cb is not None:
             agree, diffs = _compare_trait_payloads(ca.trait_payload, cb.trait_payload)
-            adjudicated.append(_build_claim(ca, agreement=agree, has_a=True, has_b=True, diffs=diffs))
+            adjudicated.append(
+                _build_claim(
+                    ca,
+                    agreement=agree,
+                    has_a=True,
+                    has_b=True,
+                    diffs=diffs,
+                    raw_list=[_cand_to_raw(ca), _cand_to_raw(cb)],
+                )
+            )
         else:
             diffs = ["Captured by Extractor A only (absent from Extractor B)."] if candidates_b is not None else []
             adjudicated.append(
@@ -341,6 +375,7 @@ def adjudicate_dual_extractions(
                     has_a=True,
                     has_b=False,
                     diffs=diffs,
+                    raw_list=[_cand_to_raw(ca)],
                 )
             )
 
@@ -355,6 +390,7 @@ def adjudicate_dual_extractions(
                         has_a=False,
                         has_b=True,
                         diffs=["Captured by Extractor B only (absent from Extractor A)."],
+                        raw_list=[_cand_to_raw(cb)],
                     )
                 )
 
@@ -371,9 +407,11 @@ def run_document_extraction_pipeline(
     taxonomy: TaxonomyResolver | None = None,
     hook_runner: HookRunner | None = None,
     writer: SingleWriter | None = None,
+    blob_store: BlobStore | None = None,
     enable_dual_extraction: bool = True,
+    enable_figure_vision: bool = True,
 ) -> list[CommitOutcome]:
-    """Run full page-windowed dual extraction -> grounding -> hooks -> SingleWriter commit."""
+    """Run full page-windowed dual extraction + optional figure-crop vision -> grounding -> hooks -> SingleWriter."""
     doc = session.get(Document, document_sha256)
     if doc is None:
         raise ValueError(f"Document sha256={document_sha256} not found.")
@@ -427,7 +465,9 @@ def run_document_extraction_pipeline(
             )
         )
         parsed_a = resp_a.parsed_json if resp_a.parsed_json is not None else _extract_json_block(resp_a.raw_text)
-        cands_a.extend(_parse_extracted_records(parsed_a, role="extractor_a", default_doi=doc.doi))
+        cands_a.extend(
+            _parse_extracted_records(parsed_a, role="extractor_a", model_id=resp_a.model_id, default_doi=doc.doi)
+        )
 
         if cands_b is not None:
             resp_b = router.invoke(PipelineRole.EXTRACTOR_B, req)
@@ -445,7 +485,9 @@ def run_document_extraction_pipeline(
                 )
             )
             parsed_b = resp_b.parsed_json if resp_b.parsed_json is not None else _extract_json_block(resp_b.raw_text)
-            cands_b.extend(_parse_extracted_records(parsed_b, role="extractor_b", default_doi=doc.doi))
+            cands_b.extend(
+                _parse_extracted_records(parsed_b, role="extractor_b", model_id=resp_b.model_id, default_doi=doc.doi)
+            )
 
     tax = taxonomy or TaxonomyResolver(offline=True)
     adjudicated = adjudicate_dual_extractions(
@@ -472,6 +514,74 @@ def run_document_extraction_pipeline(
                     HookSeverity.SOFT,
                 )
             )
-        outcomes.append(w.commit_machine_claim(session, adj.claim, hooks))
+        outcomes.append(w.commit_machine_claim(session, adj.claim, hooks, raw_claims=adj.raw_claims))
+
+    # Optional Figure-Crop Vision pass when FIGURE_VISION is routed and figures were detected
+    if enable_figure_vision and blob_store is not None and PipelineRole.FIGURE_VISION in router.routes:
+        pdf_abspath = blob_store.resolve(doc.blob_relpath)
+        for pg in pages:
+            for fig in (pg.figures_json or [])[:4]:
+                bbox = fig.get("bbox")
+                if not bbox:
+                    continue
+                crop_rel = render_region_crop(pdf_abspath, page_number=pg.page_number, bbox=bbox, blob_store=blob_store)
+                crop_abs = blob_store.resolve(crop_rel)
+                v_req = ModelRequest(
+                    system_prompt=(
+                        "You are reading a cropped scientific figure or table image for TraitTrawler 2.0. "
+                        "Extract only clearly legible species-level values visible in the image. "
+                        "Return JSON {\"records\": [...]} with signal_type=\"figure_extracted\"."
+                    ),
+                    user_prompt=f"Page {pg.page_number} figure crop from {doc.extracted_title or doc.original_filename}.\nPage caption context:\n{pg.clean_text[:1500]}",
+                    json_schema={"type": "object", "properties": {"records": {"type": "array"}}, "required": ["records"]},
+                    image_paths=[str(crop_abs)],
+                )
+                v_resp = router.invoke(PipelineRole.FIGURE_VISION, v_req)
+                v_parsed = v_resp.parsed_json if v_resp.parsed_json is not None else _extract_json_block(v_resp.raw_text)
+                for fc in _parse_extracted_records(
+                    v_parsed, role="figure_vision", model_id=v_resp.model_id, default_doi=doc.doi
+                ):
+                    anchor = EvidenceAnchorInput(
+                        document_sha256=doc.sha256,
+                        page_number=pg.page_number,
+                        verbatim_quote=fc.verbatim_quote or f"Figure panel on page {pg.page_number}",
+                        bbox_json=[bbox],
+                        crop_blob_path=crop_rel,
+                        source_modality=SourceModality.IMAGE,
+                        grounding_mode=GroundingMode.FIGURE_CROP,
+                        grounding_score=0.85,
+                    )
+                    f_claim = CandidateClaimInput(
+                        project_id=project_id,
+                        taxon=tax.resolve(fc.printed_name),
+                        trait_payload=fc.trait_payload,
+                        evidence_anchors=[anchor],
+                        signal_type=SignalType.FIGURE_EXTRACTED,
+                        is_compilation=fc.is_compilation,
+                        primary_doi=fc.primary_doi or doc.doi,
+                        primary_citation=fc.primary_citation or doc.extracted_title,
+                        calibrated_confidence=min(0.75, fc.raw_confidence),
+                        confidence_tier="medium",
+                        notes=fc.notes,
+                    )
+                    f_hooks = runner.run(f_claim, ctx)
+                    outcomes.append(
+                        w.commit_machine_claim(
+                            session,
+                            f_claim,
+                            f_hooks,
+                            raw_claims=[
+                                {
+                                    "extractor_role": "figure_vision",
+                                    "model_id": v_resp.model_id,
+                                    "printed_name": fc.printed_name,
+                                    "page_number": pg.page_number,
+                                    "verbatim_quote": anchor.verbatim_quote,
+                                    "trait_payload": {k: v.model_dump(mode="json") for k, v in fc.trait_payload.items()},
+                                    "raw_confidence": fc.raw_confidence,
+                                }
+                            ],
+                        )
+                    )
 
     return outcomes
