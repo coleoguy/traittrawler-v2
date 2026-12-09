@@ -42,11 +42,11 @@ body {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 8px 20px 0;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  overflow-x: auto;
 }
 .tab {
   background: transparent;
@@ -174,11 +174,13 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 }
 .branch-item {
   display: flex;
+  flex-direction: row;
   align-items: flex-start;
   gap: 8px;
   padding: 6px 0;
   border-bottom: 1px solid rgba(38, 51, 73, 0.6);
   font-size: 12px;
+  color: var(--text);
 }
 .branch-item:last-child { border-bottom: none; }
 .branch-item input { width: auto; margin-top: 2px; }

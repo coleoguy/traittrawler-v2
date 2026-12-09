@@ -38,6 +38,7 @@ from traittrawler.core.models import (
     CurationReview,
     Document,
     EvidenceAnchor,
+    ExtractionRun,
     OntologyProposal,
     OntologySnapshot,
     PipelineJob,
@@ -49,6 +50,7 @@ from traittrawler.core.models import (
 )
 from traittrawler.core.types import TraitValue
 from traittrawler.core.writer import SingleWriter, WritePolicyError
+from traittrawler.export.ontology_pr import build_ontology_maintainer_bundle
 from traittrawler.export.releases import build_release_bundle
 from traittrawler.grounding.taxonomy import TaxonomyResolver, resolve_project_records_taxonomy
 from traittrawler.ingest.acquisition import (
@@ -73,7 +75,8 @@ from traittrawler.providers.cli_bridge import OfficialCLIBridgeProvider, detect_
 from traittrawler.providers.cloud_api import CloudAPIProvider, KeychainVault
 from traittrawler.providers.local_mlx import LocalOpenAIProvider, detect_local_hardware
 from traittrawler.providers.router import UniversalModelRouter
-from traittrawler.validation.hooks import HookRunner, hook_karyotype_2n_hac_arithmetic
+from traittrawler.validation.calibration import fit_project_calibrator
+from traittrawler.validation.hooks import DEFAULT_DOMAIN_HOOKS, HookRunner
 
 
 class _HeuristicDemoProvider(ModelProvider):
@@ -284,7 +287,16 @@ def create_app(
     snap_dir = Path(snapshots_dir).expanduser().resolve() if snapshots_dir else (repo_root / "snapshots")
     ui_dir = Path(static_dir).expanduser().resolve() if static_dir else (repo_root / "frontend" / "public")
 
-    routing_state = RoutingConfigRequest()
+    routing_config_path = root / "routing_config.json"
+    if routing_config_path.exists():
+        try:
+            routing_state = RoutingConfigRequest.model_validate_json(
+                routing_config_path.read_text(encoding="utf-8")
+            )
+        except Exception:
+            routing_state = RoutingConfigRequest()
+    else:
+        routing_state = RoutingConfigRequest()
 
     def _build_provider(kind: str) -> ModelProvider | None:
         if kind in {"none", ""}:
@@ -386,6 +398,7 @@ def create_app(
     def update_routing(req: RoutingConfigRequest) -> dict[str, Any]:
         nonlocal routing_state
         routing_state = req
+        routing_config_path.write_text(routing_state.model_dump_json(indent=2), encoding="utf-8")
         return {"status": "updated", "routing": routing_state.model_dump()}
 
     # -------------------- Projects & Ontology-First Bootstrap --------------------
@@ -779,6 +792,30 @@ def create_app(
             sess.flush()
             return {"id": p.id, "status": p.status}
 
+    @app.get("/api/projects/{project_id}/ontology-maintainer-bundle")
+    def export_ontology_maintainer_bundle(
+        project_id: str,
+        download: str | None = Query(None, description="Optional: markdown | robot"),
+    ) -> Any:
+        with db.session() as sess:
+            try:
+                bundle = build_ontology_maintainer_bundle(sess, project_id=project_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if download == "markdown":
+                return Response(
+                    content=bundle["github_issue_markdown"],
+                    media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{bundle["ontology_id"] or "ontology"}_maintainer_issue.md"'},
+                )
+            if download == "robot":
+                return Response(
+                    content=bundle["robot_template_tsv"],
+                    media_type="text/tab-separated-values; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{bundle["ontology_id"] or "ontology"}_robot_template.tsv"'},
+                )
+            return bundle
+
     # -------------------- Corpus, Multi-PDF Upload, OCR, Taxonomy & Jobs --------------------
     @app.get("/api/projects/{project_id}/documents")
     def list_documents(project_id: str) -> list[dict[str, Any]]:
@@ -1030,7 +1067,8 @@ def create_app(
             ont = _load_project_ontology(snap)
             router = _build_router(force_demo=req.use_demo_extractor)
             tax = TaxonomyResolver(cache_path=root / "taxonomy_cache.json", offline=req.use_demo_extractor)
-            runner = HookRunner(extra_hooks=[hook_karyotype_2n_hac_arithmetic])
+            runner = HookRunner(extra_hooks=DEFAULT_DOMAIN_HOOKS)
+            cal, _ = fit_project_calibrator(sess, project_id)
             outcomes = run_document_extraction_pipeline(
                 sess,
                 project_id=project_id,
@@ -1041,6 +1079,7 @@ def create_app(
                 hook_runner=runner,
                 writer=writer,
                 blob_store=blobs,
+                calibrator=cal,
                 enable_dual_extraction=req.enable_dual_extraction,
                 enable_figure_vision=req.enable_figure_vision,
             )
@@ -1282,6 +1321,17 @@ def create_app(
                 bucket = hook_summary.setdefault(h.hook_name, {"pass": 0, "fail": 0})
                 bucket[h.verdict] = bucket.get(h.verdict, 0) + 1
 
+            _, cal_metrics = fit_project_calibrator(sess, project_id)
+            runs = sess.execute(
+                select(ExtractionRun).where(ExtractionRun.project_id == project_id)
+            ).scalars().all()
+            telemetry = {
+                "run_count": len(runs),
+                "total_prompt_tokens": sum(r.prompt_tokens for r in runs),
+                "total_completion_tokens": sum(r.completion_tokens for r in runs),
+                "total_estimated_cost_usd": round(sum(r.estimated_cost_usd for r in runs), 5),
+            }
+
             return {
                 "total_records": total,
                 "by_curation_status": by_status,
@@ -1291,6 +1341,8 @@ def create_app(
                 "quote_grounding_rate": round(with_grounded_anchor / total, 4) if total else 1.0,
                 "ncbi_taxid_rate": round(with_ncbi / total, 4) if total else 1.0,
                 "hook_summary": hook_summary,
+                "calibration": cal_metrics.__dict__ if cal_metrics else None,
+                "telemetry": telemetry,
             }
 
     @app.post("/api/projects/{project_id}/export")

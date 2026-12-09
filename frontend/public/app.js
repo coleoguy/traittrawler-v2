@@ -349,6 +349,16 @@ $("#save-rulebook-btn").addEventListener("click", async () => {
   }
 });
 
+$("#btn-export-ont-md").addEventListener("click", () => {
+  if (!state.activeProjectId) return toast("Select a project first.", true);
+  window.open(`/api/projects/${state.activeProjectId}/ontology-maintainer-bundle?download=markdown`, "_blank");
+});
+
+$("#btn-export-ont-robot").addEventListener("click", () => {
+  if (!state.activeProjectId) return toast("Select a project first.", true);
+  window.open(`/api/projects/${state.activeProjectId}/ontology-maintainer-bundle?download=robot`, "_blank");
+});
+
 $("#proposal-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!state.activeProjectId) return toast("Create or select a project first.", true);
@@ -956,7 +966,17 @@ document.addEventListener("keydown", (e) => {
 
 // ---------------- Quality & Compliance Lab ----------------
 async function loadCompliance() {
-  if (!state.activeProjectId) return;
+  if (!state.activeProjectId) {
+    $("#compliance-kpis").innerHTML = `
+      <div class="kpi"><div class="val">0</div><div class="lbl">Total Records</div></div>
+      <div class="kpi"><div class="val">0</div><div class="lbl">ValidatedByHuman</div></div>
+      <div class="kpi"><div class="val">0</div><div class="lbl">Needs Review Queue</div></div>
+      <div class="kpi"><div class="val">—</div><div class="lbl">Quote Grounding</div></div>
+      <div class="kpi"><div class="val">—</div><div class="lbl">Citation Compliance</div></div>
+      <div class="kpi"><div class="val">—</div><div class="lbl">NCBI TaxID (GoaT)</div></div>
+    `;
+    return;
+  }
   const [comp, ov] = await Promise.all([
     api(`/api/projects/${state.activeProjectId}/compliance`),
     api(`/api/projects/${state.activeProjectId}/overview`),
@@ -985,6 +1005,22 @@ async function loadCompliance() {
         .join("")
     : `<p class="muted">No machine hook runs recorded yet.</p>`;
 
+  const cal = comp.calibration;
+  const tel = comp.telemetry || {};
+  $("#calibration-box").innerHTML = `
+    <div><strong>LLM Extraction Runs:</strong> ${tel.run_count || 0} calls | ${(tel.total_prompt_tokens || 0).toLocaleString()} prompt / ${(tel.total_completion_tokens || 0).toLocaleString()} completion tokens | Est. spend: <code>$${Number(tel.total_estimated_cost_usd || 0).toFixed(4)}</code></div>
+    ${
+      cal
+        ? `<div class="mt-8"><strong>Isotonic PAV Calibration (n=${cal.sample_size} human reviews):</strong>
+             Empirical accuracy <strong>${Math.round(cal.value_accuracy * 100)}%</strong> |
+             Brier score <code>${cal.brier_before}</code> &rarr; <code>${cal.brier_after}</code> |
+             Gate safety <strong>${Math.round(cal.curation_gate_safety * 100)}%</strong>
+             ${cal.high_tier_accuracy != null ? `| High-tier accuracy <strong>${Math.round(cal.high_tier_accuracy * 100)}%</strong>` : ""}
+           </div>`
+        : `<div class="muted mt-8">Review at least 3 machine-extracted records in the Workbench to automatically fit live isotonic confidence calibration.</div>`
+    }
+  `;
+
   $("#audit-ledger").innerHTML = (ov.audit_events || [])
     .map(
       (ev) =>
@@ -1011,7 +1047,10 @@ $("#quality-resolve-tax-btn").addEventListener("click", async () => {
 
 // ---------------- Explorer & Exports ----------------
 async function loadExplorer() {
-  if (!state.activeProjectId) return;
+  if (!state.activeProjectId) {
+    $("#explorer-tbody").innerHTML = `<tr><td colspan="8" class="muted">Create or select a project in Tab 1 to explore and export records.</td></tr>`;
+    return;
+  }
   const q = $("#explorer-search").value.trim();
   const ver = $("#explorer-verif").value;
   const params = new URLSearchParams();

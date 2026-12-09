@@ -61,7 +61,7 @@
             <label>Or Live OLS4 URL (overrides built-in snapshot)
               <input name="ols4_url" type="url" placeholder="https://toso.tol.sanger.ac.uk/ontologies/toso" />
             </label>
-            <label>Or Upload Ontology File (<code>.obo</code>, <code>.owl</code>, <code>.tsv</code>)
+            <label><span>Or Upload Ontology File (<code>.obo</code>, <code>.owl</code>, <code>.tsv</code>)</span>
               <input name="ontology_file" type="file" accept=".obo,.owl,.rdf,.xml,.tsv,.csv" />
             </label>
 
@@ -71,7 +71,7 @@
             </div>
             <div id="branch-picker-box" class="branch-picker hidden"></div>
 
-            <label>Optional: Existing Database Spreadsheet (<code>.csv</code>, <code>.tsv</code>, <code>.xlsx</code>)
+            <label><span>Optional: Existing Database Spreadsheet (<code>.csv</code>, <code>.tsv</code>, <code>.xlsx</code>)</span>
               <input name="spreadsheet_file" type="file" accept=".csv,.tsv,.xlsx" />
             </label>
             <div class="grid-2-tight">
@@ -110,7 +110,13 @@
           </div>
 
           <form id="proposal-form" class="stack mt-16">
-            <h4>Flag Ontology Gap / Synonym / Polysemy</h4>
+            <div class="row-between wrap">
+              <h4>Flag Ontology Gap / Synonym / Polysemy</h4>
+              <div class="row">
+                <button type="button" id="btn-export-ont-md" class="btn btn-ghost btn-sm">Export GitHub Issue (.md)</button>
+                <button type="button" id="btn-export-ont-robot" class="btn btn-ghost btn-sm">Export ROBOT (.tsv)</button>
+              </div>
+            </div>
             <div class="grid-2-tight">
               <select name="proposal_type">
                 <option value="missing_term">Missing Term</option>
@@ -258,6 +264,8 @@
         <div class="card">
           <h3>Deterministic Hook Pass / Fail Breakdown</h3>
           <div id="hook-breakdown" class="muted">No hook results yet.</div>
+          <h3 class="mt-16">Live Isotonic Confidence Calibration &amp; Run Telemetry</h3>
+          <div id="calibration-box" class="info-box muted">Review at least 3 machine records to fit empirical calibration.</div>
         </div>
         <div class="card">
           <h3>Append-Only Hash-Chained Audit Ledger</h3>

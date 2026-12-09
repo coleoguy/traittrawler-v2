@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 
 @dataclass(frozen=True)
@@ -82,3 +86,34 @@ class IsotonicCalibrator:
         if calibrated >= 0.65:
             return "medium"
         return "low"
+
+
+def fit_project_calibrator(
+    session: Session,
+    project_id: str,
+    *,
+    min_samples: int = 3,
+) -> tuple[IsotonicCalibrator | None, CalibrationMetrics | None]:
+    """Fit an IsotonicCalibrator from human review decisions (`confirm` = correct, `edit`/`reject` = wrong)."""
+    from sqlalchemy import select
+
+    from traittrawler.core.models import CanonicalRecord, CurationReview
+
+    rows = session.execute(
+        select(CanonicalRecord.calibrated_confidence, CurationReview.action)
+        .join(CurationReview, CurationReview.record_id == CanonicalRecord.id)
+        .where(
+            CanonicalRecord.project_id == project_id,
+            CanonicalRecord.calibrated_confidence.is_not(None),
+            CurationReview.action.in_(["confirm", "edit", "reject"]),
+        )
+    ).all()
+
+    if len(rows) < min_samples:
+        return None, None
+
+    raw_scores = [float(r[0]) for r in rows]
+    is_correct = [r[1] == "confirm" for r in rows]
+    cal = IsotonicCalibrator()
+    metrics = cal.fit(raw_scores, is_correct)
+    return cal, metrics

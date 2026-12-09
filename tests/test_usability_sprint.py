@@ -18,6 +18,13 @@ from traittrawler.api.app import create_app
 from traittrawler.core.blobs import BlobStore
 from traittrawler.core.db import Database
 from traittrawler.core.models import CanonicalRecord, Project, RawClaim
+from traittrawler.core.types import (
+    CandidateClaimInput,
+    FieldState,
+    SignalType,
+    TaxonIdentityInput,
+    TraitValue,
+)
 from traittrawler.core.writer import SingleWriter
 from traittrawler.grounding.taxonomy import TaxonomyResolver
 from traittrawler.ingest.ocr import AppleVisionOCR
@@ -32,7 +39,15 @@ from traittrawler.providers.base import (
     ProviderStatus,
 )
 from traittrawler.providers.router import UniversalModelRouter
-from traittrawler.validation.hooks import HookRunner, hook_karyotype_2n_hac_arithmetic
+from traittrawler.validation.hooks import (
+    DEFAULT_DOMAIN_HOOKS,
+    HookRunner,
+    ValidationContext,
+    hook_chromosome_bounds,
+    hook_karyotype_2n_hac_arithmetic,
+    hook_selfing_rate_bounds,
+    hook_sleep_duration_bounds,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOSO_SNAPSHOT = REPO_ROOT / "snapshots" / "toso-2026-05-18"
@@ -387,3 +402,127 @@ def test_apple_vision_ocr_on_scanned_pdf(tmp_path: Path) -> None:
     assert ext["records_committed"] >= 1
     recs = client.get(f"/api/projects/{proj_id}/records").json()
     assert recs[0]["evidence_anchors"][0]["bbox_json"] is not None
+
+
+def test_persistent_routing_calibration_domain_hooks_and_ontology_pr_export(tmp_path: Path) -> None:
+    data_dir = tmp_path / "persist_app"
+
+    # 1. Routing persists across fresh app restarts
+    app1 = create_app(data_dir=data_dir, snapshots_dir=TOSO_SNAPSHOT.parent)
+    c1 = TestClient(app1)
+    c1.post(
+        "/api/compute/routing",
+        json={
+            "extractor_a": "local_mlx",
+            "extractor_b": "cli_claude",
+            "figure_vision": "api_gemini",
+            "local_base_url": "http://192.168.1.42:8080/v1",
+            "local_model_id": "mlx-community/Qwen2.5-32B-Instruct-4bit",
+            "budget_limit_usd": 42.5,
+        },
+    )
+    app2 = create_app(data_dir=data_dir, snapshots_dir=TOSO_SNAPSHOT.parent)
+    c2 = TestClient(app2)
+    st = c2.get("/api/compute/status").json()
+    assert st["routing"]["extractor_a"] == "local_mlx"
+    assert st["routing"]["extractor_b"] == "cli_claude"
+    assert st["routing"]["figure_vision"] == "api_gemini"
+    assert st["routing"]["local_base_url"] == "http://192.168.1.42:8080/v1"
+    assert st["routing"]["budget_limit_usd"] == 42.5
+
+    # 2. Expanded domain hooks catch biologically impossible values
+    ctx = ValidationContext()
+    bad_chr = CandidateClaimInput(
+        project_id="p",
+        taxon=TaxonIdentityInput(printed_name="Tribolium castaneum"),
+        trait_payload={"diploid_number_2n": TraitValue(state=FieldState.REPORTED, value="5000", numeric_value=5000.0)},
+        primary_doi="10.1000/test",
+    )
+    assert hook_chromosome_bounds(bad_chr, ctx).verdict == "fail"
+
+    bad_sleep = CandidateClaimInput(
+        project_id="p",
+        taxon=TaxonIdentityInput(printed_name="Aplysia californica"),
+        trait_payload={
+            "total_sleep_hours_per_day": TraitValue(state=FieldState.REPORTED, value="26", numeric_value=26.0, unit="h/day")
+        },
+        primary_doi="10.1000/test",
+    )
+    assert hook_sleep_duration_bounds(bad_sleep, ctx).verdict == "fail"
+
+    bad_self = CandidateClaimInput(
+        project_id="p",
+        taxon=TaxonIdentityInput(printed_name="Solanum lycopersicum"),
+        trait_payload={
+            "selfing_rate": TraitValue(state=FieldState.REPORTED, value="0.7", numeric_value=0.7),
+            "outcrossing_rate": TraitValue(state=FieldState.REPORTED, value="0.6", numeric_value=0.6),
+        },
+        primary_doi="10.1000/test",
+    )
+    assert hook_selfing_rate_bounds(bad_self, ctx).verdict == "fail"
+    assert len(DEFAULT_DOMAIN_HOOKS) >= 5
+
+    # 3. Ontology maintainer bundle export (GitHub Issue MD + ROBOT TSV) + Live Calibration after 3 reviews
+    boot = c2.post(
+        "/api/projects/bootstrap",
+        data={"name": "Calibration & PR Test", "builtin_snapshot": "toso-2026-05-18", "import_legacy_rows": "false"},
+    ).json()
+    pid = boot["project_id"]
+
+    c2.post(
+        f"/api/projects/{pid}/ontology-proposals",
+        json={
+            "proposal_type": "synonym",
+            "target_curie": "TOSO:0000103",
+            "proposed_label": "XYp parachute system",
+            "rationale": "Standard Coleoptera cytogenetics terminology.",
+            "proposed_by": "0000-0002-0000-0001",
+        },
+    )
+
+    bundle = c2.get(f"/api/projects/{pid}/ontology-maintainer-bundle").json()
+    assert bundle["hygiene_count"] > 0
+    assert bundle["proposal_count"] == 1
+    assert "XYp parachute system" in bundle["github_issue_markdown"]
+    assert "oboInOwl:hasExactSynonym" in bundle["robot_template_tsv"]
+
+    md_dl = c2.get(f"/api/projects/{pid}/ontology-maintainer-bundle?download=markdown")
+    assert md_dl.status_code == 200
+    assert "text/markdown" in md_dl.headers["content-type"]
+
+    robot_dl = c2.get(f"/api/projects/{pid}/ontology-maintainer-bundle?download=robot")
+    assert robot_dl.status_code == 200
+    assert "tab-separated-values" in robot_dl.headers["content-type"]
+
+    # Ingest a PDF with 3 species, extract with demo, review all 3, and verify live calibration fits!
+    pdf3 = _make_text_pdf(
+        tmp_path / "three_species.pdf",
+        "Tribolium castaneum has 2n = 20 chromosomes with XYp system.\n"
+        "Tenebrio molitor has 2n = 20 chromosomes with XY system.\n"
+        "Leptinotarsa decemlineata has 2n = 35 chromosomes with X0 system.\n",
+    )
+    up = c2.post(
+        f"/api/projects/{pid}/documents/upload",
+        files={"file": ("three_species.pdf", pdf3.read_bytes(), "application/pdf")},
+    ).json()
+    c2.post(
+        f"/api/projects/{pid}/documents/{up['sha256']}/extract",
+        json={"use_demo_extractor": True, "enable_dual_extraction": False},
+    )
+    recs = c2.get(f"/api/projects/{pid}/records").json()
+    assert len(recs) >= 3
+
+    actions = ["confirm", "confirm", "reject"]
+    for rec, act in zip(recs[:3], actions):
+        r = c2.post(
+            f"/api/records/{rec['id']}/review",
+            json={"reviewer_orcid": "0000-0002-0000-0001", "action": act, "rationale": "pilot review"},
+        )
+        assert r.status_code == 200
+
+    comp = c2.get(f"/api/projects/{pid}/compliance").json()
+    assert comp["calibration"] is not None
+    assert comp["calibration"]["sample_size"] == 3
+    assert comp["telemetry"]["run_count"] >= 1
+    assert SignalType.PRIMARY.value in comp["by_signal_type"]
+

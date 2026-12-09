@@ -151,12 +151,127 @@ def hook_karyotype_2n_hac_arithmetic(claim: CandidateClaimInput, _ctx: Validatio
     return HookResult.passed("hook_karyotype_2n_hac_arithmetic")
 
 
+def hook_chromosome_bounds(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
+    """HARD/SOFT: Ensure reported chromosome counts are biologically plausible positive integers."""
+    dip_tv = claim.trait_payload.get("diploid_number_2n")
+    if dip_tv and dip_tv.state == FieldState.REPORTED and dip_tv.numeric_value is not None:
+        v = dip_tv.numeric_value
+        if v < 2 or v > 1440:
+            return HookResult.failed(
+                "hook_chromosome_bounds",
+                f"Implausible diploid number 2n={v} (expected 2..1440).",
+                HookSeverity.HARD,
+            )
+        if abs(v - round(v)) > 1e-6:
+            return HookResult.failed(
+                "hook_chromosome_bounds",
+                f"Non-integer diploid number 2n={v}.",
+                HookSeverity.SOFT,
+            )
+    hac_tv = claim.trait_payload.get("haploid_autosome_count")
+    if hac_tv and hac_tv.state == FieldState.REPORTED and hac_tv.numeric_value is not None:
+        v = hac_tv.numeric_value
+        if v < 1 or v > 720:
+            return HookResult.failed(
+                "hook_chromosome_bounds",
+                f"Implausible haploid autosome count HAC={v} (expected 1..720).",
+                HookSeverity.HARD,
+            )
+    return HookResult.passed("hook_chromosome_bounds")
+
+
+def hook_sleep_duration_bounds(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
+    """HARD: Sleep duration traits (h/day) must lie in [0, 24], and REM + NREM <= Total + 0.5."""
+    sleep_slots = {
+        k: tv
+        for k, tv in claim.trait_payload.items()
+        if tv.state == FieldState.REPORTED
+        and tv.numeric_value is not None
+        and "sleep" in k.lower()
+        and ("hour" in k.lower() or (tv.unit or "").lower() in {"h", "h/day", "hours", "hr", "hrs"})
+    }
+    for k, tv in sleep_slots.items():
+        val = float(tv.numeric_value or 0.0)
+        if val < 0.0 or val > 24.0:
+            return HookResult.failed(
+                "hook_sleep_duration_bounds",
+                f"Sleep slot {k!r}={val} h/day is outside physical bounds [0, 24].",
+                HookSeverity.HARD,
+            )
+    tot = claim.trait_payload.get("total_sleep_hours_per_day")
+    rem = claim.trait_payload.get("rem_sleep_hours_per_day")
+    nrem = claim.trait_payload.get("nrem_sleep_hours_per_day")
+    if (
+        tot
+        and rem
+        and nrem
+        and all(t.state == FieldState.REPORTED and t.numeric_value is not None for t in (tot, rem, nrem))
+    ):
+        if float(rem.numeric_value or 0.0) + float(nrem.numeric_value or 0.0) > float(tot.numeric_value or 0.0) + 0.5:
+            return HookResult.failed(
+                "hook_sleep_duration_bounds",
+                f"REM ({rem.numeric_value}) + NREM ({nrem.numeric_value}) exceeds Total sleep ({tot.numeric_value}).",
+                HookSeverity.SOFT,
+            )
+    return HookResult.passed("hook_sleep_duration_bounds")
+
+
+def hook_selfing_rate_bounds(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
+    """HARD: Selfing/outcrossing rates must be probabilities in [0, 1] and sum to ~1 if both reported."""
+    self_tv = claim.trait_payload.get("selfing_rate")
+    out_tv = claim.trait_payload.get("outcrossing_rate")
+    for name, tv in (("selfing_rate", self_tv), ("outcrossing_rate", out_tv)):
+        if tv and tv.state == FieldState.REPORTED and tv.numeric_value is not None:
+            v = float(tv.numeric_value)
+            if v < 0.0 or v > 1.0:
+                return HookResult.failed(
+                    "hook_selfing_rate_bounds",
+                    f"{name}={v} is outside probability bounds [0.0, 1.0].",
+                    HookSeverity.HARD,
+                )
+    if (
+        self_tv
+        and out_tv
+        and self_tv.state == FieldState.REPORTED
+        and out_tv.state == FieldState.REPORTED
+        and self_tv.numeric_value is not None
+        and out_tv.numeric_value is not None
+    ):
+        total = float(self_tv.numeric_value) + float(out_tv.numeric_value)
+        if not (0.95 <= total <= 1.05):
+            return HookResult.failed(
+                "hook_selfing_rate_bounds",
+                f"selfing_rate ({self_tv.numeric_value}) + outcrossing_rate ({out_tv.numeric_value}) = {total:.3f} != 1.0.",
+                HookSeverity.SOFT,
+            )
+    return HookResult.passed("hook_selfing_rate_bounds")
+
+
+def hook_compilation_flag_consistency(claim: CandidateClaimInput, _ctx: ValidationContext) -> HookResult:
+    """SOFT: Flag secondary compilation rows so curators verify primary provenance before merging."""
+    if claim.is_compilation or claim.signal_type == SignalType.COMPILATION:
+        return HookResult.failed(
+            "hook_compilation_flag_consistency",
+            "Secondary compilation/review record — verify primary citation to prevent double-counting.",
+            HookSeverity.SOFT,
+        )
+    return HookResult.passed("hook_compilation_flag_consistency")
+
+
 UNIVERSAL_HOOKS: list[HookFn] = [
     hook_quote_grounded,
     hook_citation_required,
     hook_verbatim_name_preserved,
     hook_five_state_integrity,
     hook_ontology_terms_valid,
+]
+
+DEFAULT_DOMAIN_HOOKS: list[HookFn] = [
+    hook_karyotype_2n_hac_arithmetic,
+    hook_chromosome_bounds,
+    hook_sleep_duration_bounds,
+    hook_selfing_rate_bounds,
+    hook_compilation_flag_consistency,
 ]
 
 

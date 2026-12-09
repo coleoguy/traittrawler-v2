@@ -20,7 +20,8 @@ from traittrawler.ingest.ocr import run_ocr_on_document
 from traittrawler.pipeline.extractors import run_document_extraction_pipeline
 from traittrawler.providers.base import BudgetExceededError, QuotaExceededError
 from traittrawler.providers.router import UniversalModelRouter
-from traittrawler.validation.hooks import HookRunner, hook_karyotype_2n_hac_arithmetic
+from traittrawler.validation.calibration import fit_project_calibrator
+from traittrawler.validation.hooks import DEFAULT_DOMAIN_HOOKS, HookRunner
 
 
 def _ts() -> str:
@@ -177,7 +178,7 @@ class BackgroundJobManager:
             offline=offline_tax,
         )
         writer = SingleWriter()
-        runner = HookRunner(extra_hooks=[hook_karyotype_2n_hac_arithmetic])
+        runner = HookRunner(extra_hooks=DEFAULT_DOMAIN_HOOKS)
 
         for idx in range(start_idx, len(shas)):
             sig = self._check_signal(job_id)
@@ -215,6 +216,7 @@ class BackgroundJobManager:
                             .limit(1)
                         ).scalar_one_or_none()
                         ont = OntologyGraph.model_validate(snap.classes_json) if snap else None
+                        cal, _ = fit_project_calibrator(sess, project_id)
                         outcomes = run_document_extraction_pipeline(
                             sess,
                             project_id=project_id,
@@ -225,6 +227,7 @@ class BackgroundJobManager:
                             hook_runner=runner,
                             writer=writer,
                             blob_store=self.blob_store,
+                            calibrator=cal,
                             enable_dual_extraction=enable_dual,
                             enable_figure_vision=enable_fig,
                         )

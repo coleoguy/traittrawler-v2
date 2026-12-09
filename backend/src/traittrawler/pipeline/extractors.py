@@ -30,6 +30,7 @@ from traittrawler.grounding.taxonomy import TaxonomyResolver
 from traittrawler.ingest.pdf_parser import render_region_crop
 from traittrawler.providers.base import ModelRequest, PipelineRole
 from traittrawler.providers.router import UniversalModelRouter
+from traittrawler.validation.calibration import IsotonicCalibrator
 from traittrawler.validation.hooks import HookRunner, ValidationContext
 
 
@@ -408,6 +409,7 @@ def run_document_extraction_pipeline(
     hook_runner: HookRunner | None = None,
     writer: SingleWriter | None = None,
     blob_store: BlobStore | None = None,
+    calibrator: IsotonicCalibrator | None = None,
     enable_dual_extraction: bool = True,
     enable_figure_vision: bool = True,
 ) -> list[CommitOutcome]:
@@ -505,6 +507,12 @@ def run_document_extraction_pipeline(
     outcomes: list[CommitOutcome] = []
 
     for adj in adjudicated:
+        if calibrator is not None and adj.claim.calibrated_confidence is not None:
+            cal_val = calibrator.predict(adj.claim.calibrated_confidence)
+            adj.claim.calibrated_confidence = cal_val
+            adj.claim.confidence_tier = (
+                "medium" if adj.disagreement_notes and cal_val >= 0.85 else IsotonicCalibrator.tier(cal_val)
+            )
         hooks = runner.run(adj.claim, ctx)
         if adj.disagreement_notes:
             hooks.append(
@@ -530,13 +538,32 @@ def run_document_extraction_pipeline(
                     system_prompt=(
                         "You are reading a cropped scientific figure or table image for TraitTrawler 2.0. "
                         "Extract only clearly legible species-level values visible in the image. "
+                        "Follow the active LinkML schema and Rulebook strictly. "
                         "Return JSON {\"records\": [...]} with signal_type=\"figure_extracted\"."
                     ),
-                    user_prompt=f"Page {pg.page_number} figure crop from {doc.extracted_title or doc.original_filename}.\nPage caption context:\n{pg.clean_text[:1500]}",
+                    user_prompt=(
+                        f"Page {pg.page_number} figure crop from {doc.extracted_title or doc.original_filename}.\n\n"
+                        f"COMPILED LINKML SCHEMA:\n{schema_yaml[:2500]}\n\n"
+                        f"RULEBOOK:\n{rb_md[:2000]}\n\n"
+                        f"Page caption context:\n{pg.clean_text[:1500]}"
+                    ),
                     json_schema={"type": "object", "properties": {"records": {"type": "array"}}, "required": ["records"]},
                     image_paths=[str(crop_abs)],
                 )
                 v_resp = router.invoke(PipelineRole.FIGURE_VISION, v_req)
+                session.add(
+                    ExtractionRun(
+                        project_id=project_id,
+                        document_sha256=doc.sha256,
+                        role="figure_vision",
+                        provider_mode=v_resp.provider_mode.value,
+                        model_id=v_resp.model_id,
+                        rulebook_version_id=rb_row.id if rb_row else None,
+                        prompt_tokens=v_resp.prompt_tokens,
+                        completion_tokens=v_resp.completion_tokens,
+                        estimated_cost_usd=v_resp.estimated_cost_usd,
+                    )
+                )
                 v_parsed = v_resp.parsed_json if v_resp.parsed_json is not None else _extract_json_block(v_resp.raw_text)
                 for fc in _parse_extracted_records(
                     v_parsed, role="figure_vision", model_id=v_resp.model_id, default_doi=doc.doi
